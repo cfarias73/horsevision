@@ -735,7 +735,10 @@ def run_full_pipeline(
     ) = _extract_quality_and_poses(video_path, language=language)
     duration_s = round(total_frames / max(fps, 1e-6), 3)
 
-    if pose_summary.get("source") != "synthetic_markers":
+    if (
+        pose_summary.get("source") != "synthetic_markers"
+        and os.getenv("ENABLE_MODAL_COTRACKER", "").strip().lower() in ("1", "true", "yes")
+    ):
         _refine_poses_with_modal_cotracker(video_path, per_frame_poses, width, height)
 
     # 3. DLC_Horse Kinematics & Stance/Swing Gait Segmentation

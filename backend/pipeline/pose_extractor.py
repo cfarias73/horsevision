@@ -304,27 +304,20 @@ class EquinePoseExtractor:
             rel[:, 1] = (xy_seq[:, 1] - body_cy) / h_scale
             return rel
 
-        def viterbi_solve_pair(joint_specs: List[Tuple[str, str, float]]) -> np.ndarray:
+        def viterbi_solve_pair(
+            joint_specs: List[Tuple[str, str, float]],
+            diag_ref_dx: Optional[np.ndarray] = None,
+            diag_weight: float = 0.0,
+        ) -> np.ndarray:
             n_j = len(joint_specs)
             rel_L = np.stack([to_rel(coords[:, k_idx[lk], :]) for lk, _, _ in joint_specs], axis=1)  # (T, J, 2)
             rel_R = np.stack([to_rel(coords[:, k_idx[rk], :]) for _, rk, _ in joint_specs], axis=1)  # (T, J, 2)
             weights = np.array([w for _, _, w in joint_specs], dtype=np.float64)
 
-            if of_disp is not None:
-                of_rel_L = np.stack([of_disp[:, k_idx[lk], :] for lk, _, _ in joint_specs], axis=1).astype(np.float64)
-                of_rel_R = np.stack([of_disp[:, k_idx[rk], :] for _, rk, _ in joint_specs], axis=1).astype(np.float64)
-                of_rel_L[:, :, 0] *= facing_arr[:, None] / h_scale
-                of_rel_L[:, :, 1] /= h_scale
-                of_rel_R[:, :, 0] *= facing_arr[:, None] / h_scale
-                of_rel_R[:, :, 1] /= h_scale
-            else:
-                of_rel_L = None
-                of_rel_R = None
-
             hoof_li = k_idx[joint_specs[0][0]]
             hoof_ri = k_idx[joint_specs[0][1]]
             sep = np.linalg.norm(rel_L[:, 0, :] - rel_R[:, 0, :], axis=1)
-            is_close = sep < 0.085
+            is_close = sep < 0.09
 
             def pos(t: int, state: int) -> Tuple[np.ndarray, np.ndarray]:
                 if state == 0:
@@ -332,13 +325,21 @@ class EquinePoseExtractor:
                 return rel_R[t], rel_L[t]
 
             def emit_cost(t: int, state: int) -> float:
-                if is_close[t] or state == 0:
-                    return 0.0
-                c_l = float(confs[t, hoof_li])
-                c_r = float(confs[t, hoof_ri])
-                return 0.022 * min(c_l, c_r)
+                cost = 0.0
+                if not is_close[t] and state == 1:
+                    c_l = float(confs[t, hoof_li])
+                    c_r = float(confs[t, hoof_ri])
+                    w_conf = 0.055 if sep[t] > 0.13 else 0.025
+                    cost += w_conf * min(c_l, c_r)
+                if diag_ref_dx is not None and diag_weight > 0.0 and not turn_frames[t]:
+                    ref = float(diag_ref_dx[t])
+                    pL, pR = pos(t, state)
+                    dx = float(pL[0, 0] - pR[0, 0])
+                    if abs(ref) > 0.08 and abs(dx) > 0.07 and ref * dx > 0:
+                        cost += diag_weight * min(1.0, (abs(ref) * abs(dx)) / 0.02)
+                return cost
 
-            switch_penalty = 0.085
+            switch_penalty = 0.060
             dp0 = np.array([0.0, 0.02], dtype=np.float64)
             dp = np.full((n_frames, 4), 1e12, dtype=np.float64)
             back = np.zeros((n_frames, 4), dtype=np.int32)
@@ -360,7 +361,7 @@ class EquinePoseExtractor:
             for t in range(2, n_frames):
                 em = (emit_cost(t, 0), emit_cost(t, 1))
                 is_turn_step = bool(turn_frames[t] or turn_frames[t - 1])
-                near_cross = bool(is_close[t] or is_close[t - 1] or sep[t - 1] < 0.12)
+                near_cross = bool(is_close[t] or is_close[t - 1] or sep[t - 1] < 0.14)
                 for s_prev in (0, 1):
                     pL1, pR1 = pos(t - 1, s_prev)
                     for s_curr in (0, 1):
@@ -373,19 +374,21 @@ class EquinePoseExtractor:
                             pL0, pR0 = pos(t - 2, s_pp)
                             trans = 0.0
                             if not is_turn_step:
+                                w_vel = 0.92 if near_cross else 0.76
+                                w_step = 1.0 - w_vel
                                 for j in range(n_j):
-                                    pred_l = pL1[j] + 0.72 * (pL1[j] - pL0[j])
-                                    pred_r = pR1[j] + 0.72 * (pR1[j] - pR0[j])
+                                    pred_l = pL1[j] + 0.90 * (pL1[j] - pL0[j])
+                                    pred_r = pR1[j] + 0.90 * (pR1[j] - pR0[j])
                                     vel_err = float(np.linalg.norm(pL2[j] - pred_l)) + float(np.linalg.norm(pR2[j] - pred_r))
                                     step_err = float(np.linalg.norm(pL2[j] - pL1[j])) + float(np.linalg.norm(pR2[j] - pR1[j]))
-                                    kin_cost = 0.68 * vel_err + 0.32 * step_err
-                                    if near_cross and of_rel_L is not None and of_rel_R is not None:
-                                        d_l = of_rel_L[t, j] if s_prev == 0 else of_rel_R[t, j]
-                                        d_r = of_rel_R[t, j] if s_prev == 0 else of_rel_L[t, j]
-                                        if not (np.isnan(d_l[0]) or np.isnan(d_r[0])):
-                                            of_err = float(np.linalg.norm(pL2[j] - (pL1[j] + d_l))) + float(np.linalg.norm(pR2[j] - (pR1[j] + d_r)))
-                                            kin_cost = 0.55 * kin_cost + 0.45 * of_err
-                                    trans += weights[j] * kin_cost
+                                    trans += weights[j] * (w_vel * vel_err + w_step * step_err)
+                                if near_cross:
+                                    vLx0 = float(pL1[0, 0] - pL0[0, 0])
+                                    vLx1 = float(pL2[0, 0] - pL1[0, 0])
+                                    vRx0 = float(pR1[0, 0] - pR0[0, 0])
+                                    vRx1 = float(pR2[0, 0] - pR1[0, 0])
+                                    if (vLx0 * vLx1 < -0.00025) and (vRx0 * vRx1 < -0.00025) and (vLx0 * vRx0 < 0):
+                                        trans += 0.14
                             cand = dp[t - 1, s_pp * 2 + s_prev] + trans + sw_cost + em[s_curr]
                             if cand < best_val:
                                 best_val = cand
@@ -425,8 +428,32 @@ class EquinePoseExtractor:
         ]
 
         fore_states = viterbi_solve_pair(fore_specs)
-        hind_states = viterbi_solve_pair(hind_specs)
         apply_pair_swaps(fore_specs, fore_states == 1)
+
+        fore_dx = to_rel(coords[:, k_idx["lf_hoof"], :])[:, 0] - to_rel(coords[:, k_idx["rf_hoof"], :])[:, 0]
+        raw_hind_dx = to_rel(coords[:, k_idx["lh_hoof"], :])[:, 0] - to_rel(coords[:, k_idx["rh_hoof"], :])[:, 0]
+        diag_ref = np.zeros(n_frames, dtype=np.float64)
+        seg_s = 0
+        while seg_s < n_frames:
+            if turn_frames[seg_s]:
+                seg_s += 1
+                continue
+            sdir = facing_arr[seg_s]
+            seg_e = seg_s
+            while seg_e < n_frames and not turn_frames[seg_e] and facing_arr[seg_e] == sdir:
+                seg_e += 1
+            if (seg_e - seg_s) >= 30:
+                fdx = fore_dx[seg_s:seg_e]
+                hdx = raw_hind_dx[seg_s:seg_e]
+                wide = (np.abs(fdx) > 0.08) & (np.abs(hdx) > 0.08)
+                if int(np.sum(wide)) >= 15 and float(np.std(fdx)) > 0.04:
+                    opp_frac = float(np.mean((fdx[wide] * hdx[wide]) < 0))
+                    pos_frac = float(np.mean(fdx > 0))
+                    if opp_frac >= 0.62 and 0.30 <= pos_frac <= 0.70:
+                        diag_ref[seg_s:seg_e] = fdx
+            seg_s = seg_e
+
+        hind_states = viterbi_solve_pair(hind_specs, diag_ref_dx=diag_ref, diag_weight=0.075)
         apply_pair_swaps(hind_specs, hind_states == 1)
 
         # 3. Segment-wise diagonal trot phase polarity verification (handles back-and-forth passes)
