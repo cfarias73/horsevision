@@ -515,7 +515,13 @@ def _build_cotracker_segments(
                     best_score = score
                     best_f = f
 
-            seed_kpts = per_frame_poses[best_f].get("keypoints_norm") or {}
+            seed_all = per_frame_poses[best_f].get("keypoints_norm") or {}
+            # Track only mid/distal limb landmarks for left-vs-right chain disambiguation
+            limb_keys = (
+                "lf_knee", "lf_hoof", "rf_knee", "rf_hoof",
+                "lh_hock", "lh_hoof", "rh_hock", "rh_hoof",
+            )
+            seed_kpts = {k: seed_all[k] for k in limb_keys if k in seed_all}
             if seed_kpts:
                 segments.append({
                     "start": cs,
@@ -526,6 +532,82 @@ def _build_cotracker_segments(
     return segments
 
 
+def _solve_chain_swap_viterbi(
+    per_frame_poses: List[Dict[str, Any]],
+    tracks_norm: Dict[str, Any],
+    vis_map: Dict[str, Any],
+    left_track_keys: tuple[str, ...],
+    right_track_keys: tuple[str, ...],
+    switch_penalty: float = 0.04,
+) -> List[bool]:
+    """
+    2-state Viterbi over (keep=0, swap=1) comparing RTMPose's anatomical limb
+    chains against CoTracker3's trajectories. Never alters joint geometry;
+    only decides when an entire L/R limb chain should be swapped.
+    """
+    n = len(per_frame_poses)
+    keep_costs = np.zeros(n, dtype=np.float64)
+    swap_costs = np.zeros(n, dtype=np.float64)
+
+    for f in range(n):
+        k_norm = per_frame_poses[f].get("keypoints_norm") or {}
+        c_keep = 0.0
+        c_swap = 0.0
+        w_sum = 0.0
+        for lk, rk in zip(left_track_keys, right_track_keys):
+            p_l = k_norm.get(lk)
+            p_r = k_norm.get(rk)
+            t_l_seq = tracks_norm.get(lk)
+            t_r_seq = tracks_norm.get(rk)
+            if not (p_l and p_r and isinstance(t_l_seq, list) and isinstance(t_r_seq, list)):
+                continue
+            if f >= len(t_l_seq) or f >= len(t_r_seq):
+                continue
+            ct_l = t_l_seq[f]
+            ct_r = t_r_seq[f]
+            if ct_l is None or ct_r is None:
+                continue
+
+            vl = float(vis_map[lk][f]) if lk in vis_map and f < len(vis_map[lk]) else 0.5
+            vr = float(vis_map[rk][f]) if rk in vis_map and f < len(vis_map[rk]) else 0.5
+            w = 0.5 * (max(0.2, vl) + max(0.2, vr))
+            d_ll = ((p_l[0] - ct_l[0]) ** 2 + (p_l[1] - ct_l[1]) ** 2) ** 0.5
+            d_rr = ((p_r[0] - ct_r[0]) ** 2 + (p_r[1] - ct_r[1]) ** 2) ** 0.5
+            d_lr = ((p_l[0] - ct_r[0]) ** 2 + (p_l[1] - ct_r[1]) ** 2) ** 0.5
+            d_rl = ((p_r[0] - ct_l[0]) ** 2 + (p_r[1] - ct_l[1]) ** 2) ** 0.5
+            c_keep += w * (d_ll + d_rr)
+            c_swap += w * (d_lr + d_rl)
+            w_sum += w
+
+        if w_sum > 0.0:
+            keep_costs[f] = c_keep / w_sum
+            swap_costs[f] = c_swap / w_sum
+
+    dp = np.zeros((n, 2), dtype=np.float64)
+    back = np.zeros((n, 2), dtype=np.int32)
+    dp[0, 0] = keep_costs[0]
+    dp[0, 1] = swap_costs[0] + switch_penalty
+    for f in range(1, n):
+        for s in (0, 1):
+            emit = keep_costs[f] if s == 0 else swap_costs[f]
+            c0 = dp[f - 1, 0] + (switch_penalty if s != 0 else 0.0)
+            c1 = dp[f - 1, 1] + (switch_penalty if s != 1 else 0.0)
+            if c0 <= c1:
+                dp[f, s] = c0 + emit
+                back[f, s] = 0
+            else:
+                dp[f, s] = c1 + emit
+                back[f, s] = 1
+
+    states = [False] * n
+    cur = 0 if dp[n - 1, 0] <= dp[n - 1, 1] else 1
+    states[n - 1] = bool(cur)
+    for f in range(n - 1, 0, -1):
+        cur = int(back[f, cur])
+        states[f - 1] = bool(cur)
+    return states
+
+
 def _refine_poses_with_modal_cotracker(
     video_path: Path,
     per_frame_poses: List[Dict[str, Any]],
@@ -533,9 +615,11 @@ def _refine_poses_with_modal_cotracker(
     height: int,
 ) -> bool:
     """
-    Calls the Modal GPU CoTracker3 worker to refine per_frame_poses across
-    directional segments. Returns True if refinement succeeded, False on any
-    error or when MODAL_TRACKER_URL is unset (preserving Phase 1.5 CPU fallback).
+    Calls the Modal GPU CoTracker3 worker as an L/R limb-chain identity oracle.
+    Preserves RTMPose AP-10K's exact anatomical joint coordinates (never
+    introducing background drift or crossed limb lines) and only swaps entire
+    contralateral chains (LF<->RF or LH<->RH) when CoTracker3 confirms a swap.
+    Returns False on error or when MODAL_TRACKER_URL is unset (Phase 1.5 fallback).
     """
     modal_url = os.getenv("MODAL_TRACKER_URL", "").strip()
     if not modal_url or len(per_frame_poses) < 8 or not video_path.exists():
@@ -568,33 +652,63 @@ def _refine_poses_with_modal_cotracker(
         if not tracks_norm:
             return False
 
-        updated = 0
+        swap_fore = _solve_chain_swap_viterbi(
+            per_frame_poses,
+            tracks_norm,
+            vis_map,
+            ("lf_knee", "lf_hoof"),
+            ("rf_knee", "rf_hoof"),
+        )
+        swap_hind = _solve_chain_swap_viterbi(
+            per_frame_poses,
+            tracks_norm,
+            vis_map,
+            ("lh_hock", "lh_hoof"),
+            ("rh_hock", "rh_hoof"),
+        )
+
+        fore_pairs = (
+            ("lf_shoulder", "rf_shoulder"),
+            ("lf_knee", "rf_knee"),
+            ("lf_fetlock", "rf_fetlock"),
+            ("lf_hoof", "rf_hoof"),
+        )
+        hind_pairs = (
+            ("lh_stifle", "rh_stifle"),
+            ("lh_hock", "rh_hock"),
+            ("lh_fetlock", "rh_fetlock"),
+            ("lh_hoof", "rh_hoof"),
+        )
+
+        swapped_frames = 0
         for f_idx, pose in enumerate(per_frame_poses):
             k_norm = pose.get("keypoints_norm")
             k_px = pose.get("keypoints_px")
+            conf = pose.get("confidence")
             if not isinstance(k_norm, dict) or not isinstance(k_px, dict):
                 continue
-            for k_name, seq in tracks_norm.items():
-                if not isinstance(seq, list) or f_idx >= len(seq):
-                    continue
-                pt = seq[f_idx]
-                if pt is None or len(pt) < 2:
-                    continue
-                v_seq = vis_map.get(k_name)
-                vis_val = float(v_seq[f_idx]) if isinstance(v_seq, list) and f_idx < len(v_seq) else 1.0
-                orig = k_norm.get(k_name)
-                # Trust CoTracker3 when visible; when occluded, guard against wild drift > 0.15
-                if vis_val < 0.5 and orig is not None:
-                    if ((pt[0] - orig[0]) ** 2 + (pt[1] - orig[1]) ** 2) ** 0.5 > 0.15:
-                        continue
-                nx = float(np.clip(pt[0], 0.0, 1.0))
-                ny = float(np.clip(pt[1], 0.0, 1.0))
-                k_norm[k_name] = [round(nx, 5), round(ny, 5)]
-                k_px[k_name] = [round(nx * width, 2), round(ny * height, 2)]
-                updated += 1
 
-        logger.info("Modal CoTracker3 refined %d keypoint-frames across %d segments.", updated, len(segments))
-        return updated > 0
+            did_swap = False
+            for do_swap, pairs in ((swap_fore[f_idx], fore_pairs), (swap_hind[f_idx], hind_pairs)):
+                if not do_swap:
+                    continue
+                did_swap = True
+                for lk, rk in pairs:
+                    if lk in k_norm and rk in k_norm:
+                        k_norm[lk], k_norm[rk] = k_norm[rk], k_norm[lk]
+                    if lk in k_px and rk in k_px:
+                        k_px[lk], k_px[rk] = k_px[rk], k_px[lk]
+                    if isinstance(conf, dict) and lk in conf and rk in conf:
+                        conf[lk], conf[rk] = conf[rk], conf[lk]
+            if did_swap:
+                swapped_frames += 1
+
+        logger.info(
+            "Modal CoTracker3 identity oracle checked %d segments (corrected %d frames).",
+            len(segments),
+            swapped_frames,
+        )
+        return True
     except Exception as exc:
         logger.warning("Modal CoTracker3 failed (%s); falling back to Phase 1.5 CPU.", exc)
         return False

@@ -346,16 +346,29 @@ def test_modal_cotracker_segment_splitting_and_refinement(monkeypatch, tmp_path)
     monkeypatch.setattr(main_mod.httpx, "post", _fail_post)
     assert main_mod._refine_poses_with_modal_cotracker(dummy_vid, poses, 1000, 1000) is False
 
-    # 3. Valid 200 response -> updates keypoints_norm & keypoints_px
+    # 3. Valid 200 response -> swaps entire L/R chain when CoTracker3 indicates swap,
+    #    while preserving exact RTMPose joint coordinates (no background drift)
     class _FakeResp:
         status_code = 200
         def json(self):
             return {
-                "tracks_norm": {"lh_hoof": [[0.42, 0.81]] * 120},
-                "visibility": {"lh_hoof": [1.0] * 120},
+                "tracks_norm": {
+                    "lh_hock": [[0.55, 0.70]] * 120,
+                    "lh_hoof": [[0.55, 0.80]] * 120,
+                    "rh_hock": [[0.40, 0.70]] * 120,
+                    "rh_hoof": [[0.40, 0.80]] * 120,
+                },
+                "visibility": {
+                    "lh_hock": [1.0] * 120,
+                    "lh_hoof": [1.0] * 120,
+                    "rh_hock": [1.0] * 120,
+                    "rh_hoof": [1.0] * 120,
+                },
             }
 
     monkeypatch.setattr(main_mod.httpx, "post", lambda *a, **kw: _FakeResp())
     assert main_mod._refine_poses_with_modal_cotracker(dummy_vid, poses, 1000, 1000) is True
-    assert poses[10]["keypoints_norm"]["lh_hoof"] == [0.42, 0.81]
-    assert poses[10]["keypoints_px"]["lh_hoof"] == [420.0, 810.0]
+    assert poses[10]["keypoints_norm"]["lh_hoof"] == [0.55, 0.80]
+    assert poses[10]["keypoints_norm"]["rh_hoof"] == [0.40, 0.80]
+    assert poses[10]["keypoints_px"]["lh_hoof"] == [550.0, 800.0]
+    assert poses[10]["keypoints_px"]["rh_hoof"] == [400.0, 800.0]
