@@ -300,3 +300,62 @@ def test_viterbi_suppresses_short_micro_swaps():
     rh_err = np.sqrt(np.mean(np.sum((fixed[:, k_idx["rh_hoof"]] - gt[:, k_idx["rh_hoof"]]) ** 2, axis=1)))
     assert lh_err < 3.0
     assert rh_err < 3.0
+
+
+def test_modal_cotracker_segment_splitting_and_refinement(monkeypatch, tmp_path):
+    """Phase 2 Modal CoTracker3 helper splits directional runs and falls back safely."""
+    import main as main_mod
+
+    poses = []
+    for i in range(120):
+        facing_right = i < 60
+        nos_x = 0.7 if facing_right else 0.3
+        hip_x = 0.3 if facing_right else 0.7
+        poses.append({
+            "frame_index": i,
+            "keypoints_norm": {
+                "nostrils": [nos_x, 0.3],
+                "hip": [hip_x, 0.3],
+                "lh_hoof": [0.40, 0.80],
+                "rh_hoof": [0.55, 0.80],
+                "lf_hoof": [0.60, 0.80],
+                "rf_hoof": [0.70, 0.80],
+            },
+            "keypoints_px": {
+                "lh_hoof": [400.0, 800.0],
+                "rh_hoof": [550.0, 800.0],
+            },
+            "confidence": {"lh_hoof": 0.9, "rh_hoof": 0.9, "lf_hoof": 0.9, "rf_hoof": 0.9},
+        })
+
+    segs = main_mod._build_cotracker_segments(poses, max_seg_len=50)
+    assert len(segs) == 4  # [0..50, 50..60, 60..110, 110..120]
+    assert all(s["end"] - s["start"] <= 50 for s in segs)
+
+    dummy_vid = tmp_path / "clip.mp4"
+    dummy_vid.write_bytes(b"fake-mp4")
+
+    # 1. Unset MODAL_TRACKER_URL -> fallback False
+    monkeypatch.delenv("MODAL_TRACKER_URL", raising=False)
+    assert main_mod._refine_poses_with_modal_cotracker(dummy_vid, poses, 1000, 1000) is False
+
+    # 2. HTTP error -> fallback False without crash
+    monkeypatch.setenv("MODAL_TRACKER_URL", "https://example.modal.run")
+    def _fail_post(*args, **kwargs):
+        raise RuntimeError("network down")
+    monkeypatch.setattr(main_mod.httpx, "post", _fail_post)
+    assert main_mod._refine_poses_with_modal_cotracker(dummy_vid, poses, 1000, 1000) is False
+
+    # 3. Valid 200 response -> updates keypoints_norm & keypoints_px
+    class _FakeResp:
+        status_code = 200
+        def json(self):
+            return {
+                "tracks_norm": {"lh_hoof": [[0.42, 0.81]] * 120},
+                "visibility": {"lh_hoof": [1.0] * 120},
+            }
+
+    monkeypatch.setattr(main_mod.httpx, "post", lambda *a, **kw: _FakeResp())
+    assert main_mod._refine_poses_with_modal_cotracker(dummy_vid, poses, 1000, 1000) is True
+    assert poses[10]["keypoints_norm"]["lh_hoof"] == [0.42, 0.81]
+    assert poses[10]["keypoints_px"]["lh_hoof"] == [420.0, 810.0]

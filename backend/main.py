@@ -10,6 +10,7 @@ Executes the 4-stage sequential equine analysis pipeline:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -448,6 +449,157 @@ def _raise_if_low_quality(quality_summary: Dict[str, Any], total_frames: int, la
         raise HTTPException(status_code=422, detail=detail)
 
 
+def _build_cotracker_segments(
+    per_frame_poses: List[Dict[str, Any]],
+    max_seg_len: int = 50,
+) -> List[Dict[str, Any]]:
+    """
+    Splits per_frame_poses into directional runs (left vs right facing) and
+    sub-segments of at most max_seg_len frames, selecting the optimal seed_frame
+    (highest limb separation + confidence) per sub-segment for CoTracker3.
+    """
+    n = len(per_frame_poses)
+    if n < 4:
+        return []
+
+    directions: List[str] = []
+    for p in per_frame_poses:
+        kpts = p.get("keypoints_norm") or {}
+        nos = kpts.get("nostrils")
+        hip = kpts.get("hip") or kpts.get("withers")
+        if nos and hip:
+            directions.append("right" if nos[0] >= hip[0] else "left")
+        else:
+            directions.append(directions[-1] if directions else "right")
+
+    runs: List[tuple[int, int]] = []
+    r_start = 0
+    for i in range(1, n):
+        if directions[i] != directions[r_start]:
+            runs.append((r_start, i))
+            r_start = i
+    runs.append((r_start, n))
+
+    segments: List[Dict[str, Any]] = []
+    for rs, re_ in runs:
+        if re_ - rs < 4:
+            continue
+        for cs in range(rs, re_, max_seg_len):
+            ce = min(re_, cs + max_seg_len)
+            if ce - cs < 4:
+                if segments and segments[-1]["end"] == cs:
+                    segments[-1]["end"] = ce
+                continue
+
+            best_f = cs
+            best_score = -1.0
+            for f in range(cs, ce):
+                p = per_frame_poses[f]
+                kpts = p.get("keypoints_norm") or {}
+                conf = p.get("confidence") or {}
+                lh = kpts.get("lh_hoof")
+                rh = kpts.get("rh_hoof")
+                lf = kpts.get("lf_hoof")
+                rf = kpts.get("rf_hoof")
+                if not (lh and rh and lf and rf):
+                    continue
+                sep = abs(lh[0] - rh[0]) + 0.5 * abs(lf[0] - rf[0])
+                c_mean = 0.25 * (
+                    float(conf.get("lh_hoof", 0.5))
+                    + float(conf.get("rh_hoof", 0.5))
+                    + float(conf.get("lf_hoof", 0.5))
+                    + float(conf.get("rf_hoof", 0.5))
+                )
+                score = sep * (0.5 + c_mean)
+                if score > best_score:
+                    best_score = score
+                    best_f = f
+
+            seed_kpts = per_frame_poses[best_f].get("keypoints_norm") or {}
+            if seed_kpts:
+                segments.append({
+                    "start": cs,
+                    "end": ce,
+                    "seed_frame": best_f,
+                    "keypoints_norm": seed_kpts,
+                })
+    return segments
+
+
+def _refine_poses_with_modal_cotracker(
+    video_path: Path,
+    per_frame_poses: List[Dict[str, Any]],
+    width: int,
+    height: int,
+) -> bool:
+    """
+    Calls the Modal GPU CoTracker3 worker to refine per_frame_poses across
+    directional segments. Returns True if refinement succeeded, False on any
+    error or when MODAL_TRACKER_URL is unset (preserving Phase 1.5 CPU fallback).
+    """
+    modal_url = os.getenv("MODAL_TRACKER_URL", "").strip()
+    if not modal_url or len(per_frame_poses) < 8 or not video_path.exists():
+        return False
+
+    segments = _build_cotracker_segments(per_frame_poses, max_seg_len=50)
+    if not segments:
+        return False
+
+    timeout_s = float(os.getenv("MODAL_TRACKER_TIMEOUT_S", "45.0"))
+    try:
+        video_b64 = base64.b64encode(video_path.read_bytes()).decode("ascii")
+        resp = httpx.post(
+            modal_url,
+            json={
+                "video_b64": video_b64,
+                "segments": segments,
+                "max_frames": len(per_frame_poses),
+                "max_dim": 448,
+            },
+            timeout=timeout_s,
+        )
+        if resp.status_code != 200:
+            logger.warning("Modal CoTracker3 returned HTTP %s; falling back to Phase 1.5 CPU.", resp.status_code)
+            return False
+
+        data = resp.json()
+        tracks_norm = data.get("tracks_norm") or {}
+        vis_map = data.get("visibility") or {}
+        if not tracks_norm:
+            return False
+
+        updated = 0
+        for f_idx, pose in enumerate(per_frame_poses):
+            k_norm = pose.get("keypoints_norm")
+            k_px = pose.get("keypoints_px")
+            if not isinstance(k_norm, dict) or not isinstance(k_px, dict):
+                continue
+            for k_name, seq in tracks_norm.items():
+                if not isinstance(seq, list) or f_idx >= len(seq):
+                    continue
+                pt = seq[f_idx]
+                if pt is None or len(pt) < 2:
+                    continue
+                v_seq = vis_map.get(k_name)
+                vis_val = float(v_seq[f_idx]) if isinstance(v_seq, list) and f_idx < len(v_seq) else 1.0
+                orig = k_norm.get(k_name)
+                # Trust CoTracker3 when visible; when occluded, guard against wild drift > 0.15
+                if vis_val < 0.5 and orig is not None:
+                    if ((pt[0] - orig[0]) ** 2 + (pt[1] - orig[1]) ** 2) ** 0.5 > 0.15:
+                        continue
+                nx = float(np.clip(pt[0], 0.0, 1.0))
+                ny = float(np.clip(pt[1], 0.0, 1.0))
+                k_norm[k_name] = [round(nx, 5), round(ny, 5)]
+                k_px[k_name] = [round(nx * width, 2), round(ny * height, 2)]
+                updated += 1
+
+        logger.info("Modal CoTracker3 refined %d keypoint-frames across %d segments.", updated, len(segments))
+        return updated > 0
+    except Exception as exc:
+        logger.warning("Modal CoTracker3 failed (%s); falling back to Phase 1.5 CPU.", exc)
+        return False
+
+
 def run_full_pipeline(
     video_path: Path,
     video_url: str,
@@ -468,6 +620,9 @@ def run_full_pipeline(
         total_frames,
     ) = _extract_quality_and_poses(video_path, language=language)
     duration_s = round(total_frames / max(fps, 1e-6), 3)
+
+    if pose_summary.get("source") != "synthetic_markers":
+        _refine_poses_with_modal_cotracker(video_path, per_frame_poses, width, height)
 
     # 3. DLC_Horse Kinematics & Stance/Swing Gait Segmentation
     kinematics = kinematics_engine.analyze(
