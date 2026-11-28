@@ -150,29 +150,29 @@ class DLCKinematicsEngine:
         baseline_hip_y = float(np.median(hip_xy[:, 1]))
         croup_elevation_mm = (baseline_hip_y - hip_xy[:, 1]) * mm_per_px
 
-        # Dorsal thoracolumbar inclination & stride-band flexion-extension ROM (zero synthetic offset)
-        spine_deg = np.degrees(
-            np.arctan2(
-                hip_xy[:, 1] - withers_xy[:, 1],
-                np.maximum(10.0, np.abs(hip_xy[:, 0] - withers_xy[:, 0])),
-            )
+        # Dorsal thoracolumbar flexion (+ in suspension/push-off) / extension (- in mid-stance)
+        back_len_px = np.maximum(
+            np.hypot(hip_xy[:, 0] - withers_xy[:, 0], hip_xy[:, 1] - withers_xy[:, 1]),
+            20.0,
         )
-        spine_centered = detrend(spine_deg, type="linear") if n_frames >= 6 else (spine_deg - np.median(spine_deg))
+        trunk_y = 0.5 * (withers_xy[:, 1] + hip_xy[:, 1])
+        trunk_up = detrend(-trunk_y, type="linear") if n_frames >= 6 else (np.median(trunk_y) - trunk_y)
         nyq = 0.5 * max(fps, 1.0)
-        if n_frames >= 24 and fps >= 10.0 and (0.55 / nyq) < 0.85:
+        if n_frames >= 24 and fps >= 10.0 and (0.65 / nyq) < 0.85:
             try:
-                hp = 0.55 / nyq
+                hp = 0.65 / nyq
                 if nyq > 7.0:
                     lp = min(6.0 / nyq, 0.90)
                     b_sp, a_sp = butter(2, [hp, lp], btype="bandpass")
                 else:
                     b_sp, a_sp = butter(2, hp, btype="highpass")
-                spine_osc = filtfilt(b_sp, a_sp, spine_centered)
+                trunk_up_osc = filtfilt(b_sp, a_sp, trunk_up)
             except Exception:
-                spine_osc = spine_centered
+                trunk_up_osc = trunk_up
         else:
-            spine_osc = spine_centered
+            trunk_up_osc = trunk_up
 
+        spine_osc = np.degrees(2.0 * np.arctan2(0.12 * trunk_up_osc, 0.5 * back_len_px))
         back_flexion_deg = [round(float(v), 2) for v in spine_osc]
         if n_frames >= 10:
             p5_back = float(np.percentile(spine_osc, 5))

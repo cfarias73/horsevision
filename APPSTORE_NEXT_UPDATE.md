@@ -11,14 +11,18 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
   - Margen inferior de recorte ampliado al 22% (`quality_gate.py`) + piso anatómico de hueso rígido en caña para que el marcador inferior permanezca en la pezuña/casco.
 - **Calibración del dorso (lomo)** en [pose_extractor.py](backend/pipeline/pose_extractor.py), [kinematics_dlc.py](backend/pipeline/kinematics_dlc.py) y [main.py](backend/main.py):
   - Se eliminó la contaminación de `tail_root` dentro de `withers_y` y el offset artificial `+3.2°`.
-  - `back_rom_deg` mide la oscilación real en banda de zancada (0.55–6.0 Hz), exponiendo además `frames[i].live_metrics.back_flexion_deg`, `kinematics_summary.back_flexion_min_deg` y `kinematics_summary.back_flexion_max_deg` de forma aditiva y compatible con iOS 1.0.
+  - `back_rom_deg` y `frames[i].live_metrics.back_flexion_deg` siguen la mecánica real de apoyo/suspensión del tronco (`-` extensión en pleno apoyo, `+` flexión en impulso/vuelo), filtrada en banda de zancada (`0.65–6.0 Hz`), con `back_flexion_min_deg` y `back_flexion_max_deg` en `kinematics_summary` de forma 100% aditiva para iOS 1.0.
 
 ---
 
 ## 2. Ya listo en código para compilar en v1.1 (`appstore/`)
 - **Goniómetro dorsal calibrado tipo RealHorse** en `appstore/src/product/components/AnalysisView.jsx`:
   - Reemplaza el ángulo geométrico constante de `14.9°` por el **`ROM` real del backend**.
-  - Escala simétrica **`+4` a `-4`** dentro del círculo (`+` flexión dorsal / `-` extensión), con banda de barrido P5–P95 en violeta tenue y **curva dinámica animada** cuadro a cuadro impulsada por `live_metrics.back_flexion_deg`, además de la lectura instantánea firmada (`+X.X°` / `-X.X°`).
+  - Escala simétrica **`+4` a `-4`** dentro del círculo asentado sobre el lomo (`+` flexión en vuelo / `-` extensión en apoyo), con banda de barrido P5–P95 en violeta tenue y **curva dinámica sutil** cuadro a cuadro impulsada por `live_metrics.back_flexion_deg`, además de la lectura instantánea firmada (`+X.X°` / `-X.X°`).
+- **Apertura post-análisis directa en `Telemetría & Video`** (`appstore/src/product/App.jsx`, `appstore/src/product/components/NativeShell.jsx`, `appstore/src/product/components/AnalysisView.jsx`):
+  - Al terminar un análisis o abrir una sesión del historial, abre por defecto en `Telemetría & Video` (visor con las mediciones sobre el caballo).
+  - Selector superior reordenado de izquierda a derecha: **`[ Telemetría & Video | Diagnóstico IA ]`**.
+  - Badge compacto **`Score/100`** en el banner del visor junto al botón **`Ver Resultados`**.
 
 ---
 
@@ -31,7 +35,8 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
    npm run build
    npx cap sync ios
    ```
-4. **Probar en simulador / iPhone físico** cargando un video lateral y verificando en **Telemetría & Video**:
+4. **Probar en simulador / iPhone físico** cargando un video lateral y verificando:
+   - Que al terminar el análisis abra directo en **Telemetría & Video** (pestaña izquierda) con la pastilla **`Score/100`** junto a **`Ver Resultados`**, y al tocar **`Ver Resultados`** o **`Diagnóstico IA`** pase al reporte completo.
    - Que el círculo dorsal muestre escala `+4` a `-4` limpia dentro del aro, `ROM` real distinto de `14.9°`, y curva moviéndose suavemente al ritmo del trote.
    - Que las 4 extremidades alternen limpiamente sin líneas cruzadas y con los marcadores sobre las pezuñas.
 5. **Archivar y enviar a App Store Connect** desde `appstore/ios/App/App.xcworkspace` (`Product → Archive → Distribute App`).

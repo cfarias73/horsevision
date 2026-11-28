@@ -467,32 +467,30 @@ def test_distal_cannon_floor_restores_retracted_hoof():
 
 
 def test_dorsal_back_rom_calibrated_without_fake_offset():
-    """Verifies dorsal ROM uses stride-band oscillation with zero synthetic +3.2 deg offset."""
+    """Verifies dorsal ROM uses trunk vertical stance/suspension phase with zero +3.2 deg offset."""
     engine = DLCKinematicsEngine()
-    n_frames = 90
+    n_frames = 96
     fps = 30.0
-    t = np.arange(n_frames, dtype=np.float64)
 
-    def _make_poses(spine_amp_deg: float):
+    def _make_poses(trunk_amp_px: float):
         poses = []
         omega = 2.0 * math.pi / 24.0
         for i in range(n_frames):
             ph = omega * i
-            tilt_rad = math.radians(spine_amp_deg * math.sin(ph))
-            # withers at (345, 130), hip 130px behind with dy from tilt_rad
-            hy = 130.0 + 130.0 * math.tan(tilt_rad)
+            # Trot trunk oscillates at 2x stride frequency: +dy downward at mid-stance, -dy upward at suspension
+            dy = trunk_amp_px * math.sin(2.0 * ph)
             kpts = {
-                "poll": [405.0, 110.0],
-                "nostrils": [430.0, 145.0],
-                "withers": [345.0, 130.0],
-                "hip": [215.0, hy],
-                "lf_shoulder": [345.0, 180.0], "rf_shoulder": [345.0, 180.0],
-                "lf_knee": [345.0, 240.0], "rf_knee": [345.0, 240.0],
+                "poll": [405.0, 110.0 + dy],
+                "nostrils": [430.0, 145.0 + dy],
+                "withers": [345.0, 130.0 + dy],
+                "hip": [215.0, 130.0 + dy],
+                "lf_shoulder": [345.0, 180.0 + dy], "rf_shoulder": [345.0, 180.0 + dy],
+                "lf_knee": [345.0, 240.0 + 0.5 * dy], "rf_knee": [345.0, 240.0 + 0.5 * dy],
                 "lf_fetlock": [345.0, 275.0], "rf_fetlock": [345.0, 275.0],
                 "lf_hoof": [345.0 + 30.0 * math.sin(ph), 300.0 - max(0.0, math.cos(ph)) * 12.0],
                 "rf_hoof": [345.0 - 30.0 * math.sin(ph), 300.0 - max(0.0, -math.cos(ph)) * 12.0],
-                "lh_stifle": [215.0, 180.0], "rh_stifle": [215.0, 180.0],
-                "lh_hock": [215.0, 240.0], "rh_hock": [215.0, 240.0],
+                "lh_stifle": [215.0, 180.0 + dy], "rh_stifle": [215.0, 180.0 + dy],
+                "lh_hock": [215.0, 240.0 + 0.5 * dy], "rh_hock": [215.0, 240.0 + 0.5 * dy],
                 "lh_fetlock": [215.0, 275.0], "rh_fetlock": [215.0, 275.0],
                 "lh_hoof": [215.0 - 30.0 * math.sin(ph), 300.0 - max(0.0, -math.cos(ph)) * 12.0],
                 "rh_hoof": [215.0 + 30.0 * math.sin(ph), 300.0 - max(0.0, math.cos(ph)) * 12.0],
@@ -503,7 +501,12 @@ def test_dorsal_back_rom_calibrated_without_fake_offset():
     flat_kin = engine.analyze(_make_poses(0.0), fps=fps, facing_direction="right")
     assert flat_kin["back_rom_deg"] == 0.0
 
-    trot_kin = engine.analyze(_make_poses(2.0), fps=fps, facing_direction="right")
-    assert 3.2 <= trot_kin["back_rom_deg"] <= 4.5
+    trot_poses = _make_poses(12.0)
+    trot_kin = engine.analyze(trot_poses, fps=fps, facing_direction="right")
+    assert 3.0 <= trot_kin["back_rom_deg"] <= 6.0
     assert len(trot_kin["back_flexion_deg"]) == n_frames
     assert "back_flexion_deg" in trot_kin["per_frame"][0]
+    # Mid-stance (lowest trunk: sin(2*ph)=+1 at i=3,15,...) -> negative flexion (extension)
+    # Suspension (highest trunk: sin(2*ph)=-1 at i=9,21,...) -> positive flexion
+    assert trot_kin["back_flexion_deg"][27] < -0.5
+    assert trot_kin["back_flexion_deg"][33] > 0.5

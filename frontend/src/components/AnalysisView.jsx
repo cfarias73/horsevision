@@ -130,13 +130,13 @@ function drawDorsalGoniometer(
   if (span < 20) return;
 
   const cx = 0.5 * (withersPx[0] + hipPx[0]);
-  const cy = 0.5 * (withersPx[1] + hipPx[1]);
+  const cy = 0.5 * (withersPx[1] + hipPx[1]) + span * 0.03;
   const dialRadius = Math.min(44, Math.max(26, span * 0.34));
   const degToPx = dialRadius * 0.22;
 
   const flex = Number.isFinite(Number(backFlexDeg)) ? Number(backFlexDeg) : 0;
   const clampedFlex = Math.max(-4.2, Math.min(4.2, flex));
-  const vertexY = cy - clampedFlex * degToPx;
+  const vertexY = cy - clampedFlex * (degToPx * 0.70);
   const maxClamped = Math.max(-4.2, Math.min(4.2, Number.isFinite(Number(maxFlexDeg)) ? Number(maxFlexDeg) : 2));
   const minClamped = Math.max(-4.2, Math.min(4.2, Number.isFinite(Number(minFlexDeg)) ? Number(minFlexDeg) : -2));
   const romDisplay = (Number.isFinite(Number(backRomDeg)) ? Number(backRomDeg) : 0).toFixed(1);
@@ -161,7 +161,7 @@ function drawDorsalGoniometer(
 
   ctx.beginPath();
   ctx.moveTo(cx - dialRadius, cy);
-  ctx.quadraticCurveTo(cx, cy - clampedFlex * degToPx * 2.0, cx + dialRadius, cy);
+  ctx.quadraticCurveTo(cx, cy - clampedFlex * degToPx * 1.15, cx + dialRadius, cy);
   ctx.lineTo(cx - dialRadius, cy);
   ctx.closePath();
   ctx.fillStyle = clampedFlex >= 0 ? 'rgba(0, 240, 255, 0.24)' : 'rgba(217, 70, 239, 0.24)';
@@ -169,7 +169,7 @@ function drawDorsalGoniometer(
 
   ctx.beginPath();
   ctx.moveTo(cx - dialRadius, cy);
-  ctx.quadraticCurveTo(cx, cy - clampedFlex * degToPx * 2.0, cx + dialRadius, cy);
+  ctx.quadraticCurveTo(cx, cy - clampedFlex * degToPx * 1.15, cx + dialRadius, cy);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
   ctx.lineWidth = 1.6;
   ctx.stroke();
@@ -899,6 +899,8 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
   const currentHorseName = horse?.name || analysisData?.metadata?.horse_name || 'Ejemplar';
   const currentDiscipline = horse?.discipline || analysisData?.metadata?.discipline || 'Trote';
   const currentPhoto = horse?.photoUrl || 'https://images.unsplash.com/photo-1553284965-83fd3e82fa5a?auto=format&fit=crop&w=500&q=80';
+  const globalScore = analysisData?.symmetry_report?.global_score;
+  const badgeColor = analysisData?.symmetry_report?.badge_color || '#10B981';
 
   return (
     <div className="flex flex-col gap-3 pt-1 view-enter">
@@ -920,15 +922,29 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
           </div>
         </div>
 
-        {onViewReport && (
-          <button
-            type="button"
-            onClick={onViewReport}
-            className="px-3 py-1.5 rounded-xl card-3d-racing-green text-white font-mono text-[11px] font-bold shadow-sm active:scale-95 transition shrink-0"
-          >
-            Ver Resultados
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {typeof globalScore === 'number' && (
+            <span
+              className="px-2 py-1 rounded-lg font-mono text-[11px] font-extrabold border"
+              style={{
+                color: badgeColor,
+                borderColor: `${badgeColor}44`,
+                backgroundColor: `${badgeColor}18`,
+              }}
+            >
+              {Math.round(globalScore)}/100
+            </span>
+          )}
+          {onViewReport && (
+            <button
+              type="button"
+              onClick={onViewReport}
+              className="px-3 py-1.5 rounded-xl card-3d-racing-green text-white font-mono text-[11px] font-bold shadow-sm active:scale-95 transition shrink-0"
+            >
+              Ver Resultados
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Synchronized Auto-Cropped Video + Canvas Stage */}
