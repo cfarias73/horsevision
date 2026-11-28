@@ -259,15 +259,17 @@ class EquinePoseExtractor:
     def _stabilize_contralateral_limbs(
         raw_coords: np.ndarray,
         conf_matrix: Optional[np.ndarray] = None,
+        of_disp: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """
         Resolves frame-to-frame contralateral L/R identity swaps and occlusion
         collapses using:
           1. Horse-relative normalized coordinates (immune to camera pan & zoom).
           2. Second-order global 4-state Viterbi solver over full limb chains
-             (hoof + hock/knee + stifle/shoulder together, zero X-cross flips).
+             with explicit state-switch hysteresis, anti-glitch run suppression,
+             and bidirectional optical-flow crossover anchoring (of_disp).
           3. PCHIP spline interpolation across short contralateral occlusion collapses.
-          4. Global diagonal trot-phase polarity check (LF<->RH, RF<->LH).
+          4. Segment-wise diagonal trot-phase polarity check (LF<->RH, RF<->LH).
           5. Per-joint isolated outlier spike guard before Savitzky-Golay smoothing.
         """
         coords = raw_coords.copy()
@@ -308,10 +310,21 @@ class EquinePoseExtractor:
             rel_R = np.stack([to_rel(coords[:, k_idx[rk], :]) for _, rk, _ in joint_specs], axis=1)  # (T, J, 2)
             weights = np.array([w for _, _, w in joint_specs], dtype=np.float64)
 
+            if of_disp is not None:
+                of_rel_L = np.stack([of_disp[:, k_idx[lk], :] for lk, _, _ in joint_specs], axis=1).astype(np.float64)
+                of_rel_R = np.stack([of_disp[:, k_idx[rk], :] for _, rk, _ in joint_specs], axis=1).astype(np.float64)
+                of_rel_L[:, :, 0] *= facing_arr[:, None] / h_scale
+                of_rel_L[:, :, 1] /= h_scale
+                of_rel_R[:, :, 0] *= facing_arr[:, None] / h_scale
+                of_rel_R[:, :, 1] /= h_scale
+            else:
+                of_rel_L = None
+                of_rel_R = None
+
             hoof_li = k_idx[joint_specs[0][0]]
             hoof_ri = k_idx[joint_specs[0][1]]
             sep = np.linalg.norm(rel_L[:, 0, :] - rel_R[:, 0, :], axis=1)
-            is_close = sep < 0.075
+            is_close = sep < 0.085
 
             def pos(t: int, state: int) -> Tuple[np.ndarray, np.ndarray]:
                 if state == 0:
@@ -325,6 +338,7 @@ class EquinePoseExtractor:
                 c_r = float(confs[t, hoof_ri])
                 return 0.022 * min(c_l, c_r)
 
+            switch_penalty = 0.085
             dp0 = np.array([0.0, 0.02], dtype=np.float64)
             dp = np.full((n_frames, 4), 1e12, dtype=np.float64)
             back = np.zeros((n_frames, 4), dtype=np.int32)
@@ -339,16 +353,20 @@ class EquinePoseExtractor:
                             step += weights[j] * (
                                 float(np.linalg.norm(pL1[j] - pL0[j])) + float(np.linalg.norm(pR1[j] - pR0[j]))
                             )
+                        if s1 != s0:
+                            step += switch_penalty
                     dp[1, s0 * 2 + s1] = dp0[s0] + step + emit_cost(1, s1)
 
             for t in range(2, n_frames):
                 em = (emit_cost(t, 0), emit_cost(t, 1))
                 is_turn_step = bool(turn_frames[t] or turn_frames[t - 1])
+                near_cross = bool(is_close[t] or is_close[t - 1] or sep[t - 1] < 0.12)
                 for s_prev in (0, 1):
                     pL1, pR1 = pos(t - 1, s_prev)
                     for s_curr in (0, 1):
                         pL2, pR2 = pos(t, s_curr)
                         c_idx = s_prev * 2 + s_curr
+                        sw_cost = switch_penalty if (not is_turn_step and s_curr != s_prev) else 0.0
                         best_val = 1e12
                         best_pp = 0
                         for s_pp in (0, 1):
@@ -360,8 +378,15 @@ class EquinePoseExtractor:
                                     pred_r = pR1[j] + 0.72 * (pR1[j] - pR0[j])
                                     vel_err = float(np.linalg.norm(pL2[j] - pred_l)) + float(np.linalg.norm(pR2[j] - pred_r))
                                     step_err = float(np.linalg.norm(pL2[j] - pL1[j])) + float(np.linalg.norm(pR2[j] - pR1[j]))
-                                    trans += weights[j] * (0.68 * vel_err + 0.32 * step_err)
-                            cand = dp[t - 1, s_pp * 2 + s_prev] + trans + em[s_curr]
+                                    kin_cost = 0.68 * vel_err + 0.32 * step_err
+                                    if near_cross and of_rel_L is not None and of_rel_R is not None:
+                                        d_l = of_rel_L[t, j] if s_prev == 0 else of_rel_R[t, j]
+                                        d_r = of_rel_R[t, j] if s_prev == 0 else of_rel_L[t, j]
+                                        if not (np.isnan(d_l[0]) or np.isnan(d_r[0])):
+                                            of_err = float(np.linalg.norm(pL2[j] - (pL1[j] + d_l))) + float(np.linalg.norm(pR2[j] - (pR1[j] + d_r)))
+                                            kin_cost = 0.55 * kin_cost + 0.45 * of_err
+                                    trans += weights[j] * kin_cost
+                            cand = dp[t - 1, s_pp * 2 + s_prev] + trans + sw_cost + em[s_curr]
                             if cand < best_val:
                                 best_val = cand
                                 best_pp = s_pp
@@ -375,6 +400,7 @@ class EquinePoseExtractor:
             states[n_frames - 2] = s_prev_end
             for t in range(n_frames - 3, -1, -1):
                 states[t] = back[t + 2, states[t + 1] * 2 + states[t + 2]]
+
             return states
 
         def apply_pair_swaps(joint_specs: List[Tuple[str, str, float]], swap_mask: np.ndarray) -> None:
@@ -992,8 +1018,20 @@ class EquinePoseExtractor:
 
         raw_coords = np.full((n_frames, n_kpts, 2), np.nan, dtype=np.float64)
         conf_matrix = np.zeros((n_frames, n_kpts), dtype=np.float64)
+        of_disp = np.full((n_frames, n_kpts, 2), np.nan, dtype=np.float64)
+        k_idx = {k: i for i, k in enumerate(DLC_KEYPOINT_NAMES)}
+        of_track_indices = [
+            k_idx[k]
+            for k in (
+                "lf_knee", "lf_hoof", "rf_knee", "rf_hoof",
+                "lh_hock", "lh_hoof", "rh_hock", "rh_hoof",
+            )
+        ]
 
         prev_gray: Optional[np.ndarray] = None
+        prev_crop_gray: Optional[np.ndarray] = None
+        prev_crop_bbox: Optional[Tuple[int, int, int, int]] = None
+        prev_onnx_idx: Optional[int] = None
         prev_pts_full: Optional[Dict[str, Tuple[float, float]]] = None
         prev_vel_full: Dict[str, Tuple[float, float]] = {k: (0.0, 0.0) for k in DLC_KEYPOINT_NAMES}
         locked_facing: Optional[int] = None
@@ -1009,6 +1047,9 @@ class EquinePoseExtractor:
             if not qrec.passed or qrec.crop_bgr is None or qrec.crop_bbox is None:
                 # Skip pose extraction on rejected frames ("Garbage In, Garbage Out")
                 prev_gray = curr_gray
+                prev_crop_gray = None
+                prev_crop_bbox = None
+                prev_onnx_idx = None
                 continue
 
             crop = qrec.crop_bgr
@@ -1030,6 +1071,60 @@ class EquinePoseExtractor:
                     raw_coords[idx, ki, 0] = curr_full[k][0]
                     raw_coords[idx, ki, 1] = curr_full[k][1]
                     conf_matrix[idx, ki] = confs[k]
+
+                # Lightweight optical-flow anchor on distal limb keypoints across consecutive crops
+                curr_crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if prev_crop_gray is not None and prev_crop_bbox is not None and prev_onnx_idx == idx - 1:
+                    pcx1, pcy1, pcx2, pcy2 = prev_crop_bbox
+                    pch, pcw = prev_crop_gray.shape[:2]
+                    psx = pcw / max(float(pcx2 - pcx1), 1.0)
+                    psy = pch / max(float(pcy2 - pcy1), 1.0)
+                    csx = cw / max(float(cx2 - cx1), 1.0)
+                    csy = ch / max(float(cy2 - cy1), 1.0)
+                    M = np.array(
+                        [
+                            [csx / max(psx, 1e-6), 0.0, (pcx1 - cx1) * csx],
+                            [0.0, csy / max(psy, 1e-6), (pcy1 - cy1) * csy],
+                        ],
+                        dtype=np.float32,
+                    )
+                    prev_aligned = cv2.warpAffine(
+                        prev_crop_gray, M, (cw, ch), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+                    )
+                    pts_in = np.array(
+                        [
+                            [
+                                (raw_coords[idx - 1, ki, 0] - cx1) * csx,
+                                (raw_coords[idx - 1, ki, 1] - cy1) * csy,
+                            ]
+                            for ki in of_track_indices
+                        ],
+                        dtype=np.float32,
+                    ).reshape(-1, 1, 2)
+                    pts_out, st_of, err_of = cv2.calcOpticalFlowPyrLK(
+                        prev_aligned,
+                        curr_crop_gray,
+                        pts_in,
+                        None,
+                        winSize=(15, 15),
+                        maxLevel=2,
+                        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.05),
+                    )
+                    if st_of is not None:
+                        max_step = 0.25 * max(float(cx2 - cx1), float(cy2 - cy1))
+                        for oj, ki in enumerate(of_track_indices):
+                            if st_of[oj][0] == 1 and (err_of is None or err_of[oj][0] < 18.0):
+                                nx_full = cx1 + float(pts_out[oj][0][0]) / max(csx, 1e-6)
+                                ny_full = cy1 + float(pts_out[oj][0][1]) / max(csy, 1e-6)
+                                dx_f = nx_full - raw_coords[idx - 1, ki, 0]
+                                dy_f = ny_full - raw_coords[idx - 1, ki, 1]
+                                if np.hypot(dx_f, dy_f) <= max_step:
+                                    of_disp[idx, ki, 0] = dx_f
+                                    of_disp[idx, ki, 1] = dy_f
+
+                prev_crop_gray = curr_crop_gray
+                prev_crop_bbox = (cx1, cy1, cx2, cy2)
+                prev_onnx_idx = idx
                 prev_gray = curr_gray
                 continue
 
@@ -1111,7 +1206,7 @@ class EquinePoseExtractor:
 
         # Stabilize contralateral limb identities (prevent L/R swaps on real videos) before AJC smoothing
         if used_onnx:
-            raw_coords = self._stabilize_contralateral_limbs(raw_coords, conf_matrix=conf_matrix)
+            raw_coords = self._stabilize_contralateral_limbs(raw_coords, conf_matrix=conf_matrix, of_disp=of_disp)
 
         # Apply RHDA Savitzky-Golay (window=7, poly=3) for AJC stabilization
         smoothed_coords, jitter_reduction_pct = self._apply_ajc_and_savgol(

@@ -258,3 +258,45 @@ def test_per_frame_facing_handles_uturn_back_and_forth():
     kin = DLCKinematicsEngine().analyze(poses, fps=fps, facing_direction="right")
     for limb in ("LF", "RF", "LH", "RH"):
         assert len(kin["limb_phases"][limb]["stance_intervals"]) >= 4
+
+
+def test_viterbi_suppresses_short_micro_swaps():
+    n_frames = 90
+    n_kpts = len(DLC_KEYPOINT_NAMES)
+    k_idx = {k: i for i, k in enumerate(DLC_KEYPOINT_NAMES)}
+    gt = np.zeros((n_frames, n_kpts, 2), dtype=np.float64)
+    t = np.arange(n_frames, dtype=np.float64)
+    omega = 2.0 * math.pi / 24.0
+
+    gt[:, k_idx["nostrils"]] = np.column_stack([np.full(n_frames, 430.0), np.full(n_frames, 145.0)])
+    gt[:, k_idx["poll"]] = np.column_stack([np.full(n_frames, 405.0), np.full(n_frames, 110.0)])
+    gt[:, k_idx["withers"]] = np.column_stack([np.full(n_frames, 345.0), np.full(n_frames, 130.0)])
+    gt[:, k_idx["hip"]] = np.column_stack([np.full(n_frames, 215.0), np.full(n_frames, 132.0)])
+
+    for pfx, base_x, phase, mid_key, prox_key in (
+        ("lf", 345.0, 0.0, "knee", "shoulder"),
+        ("rf", 345.0, math.pi, "knee", "shoulder"),
+        ("lh", 215.0, math.pi, "hock", "stifle"),
+        ("rh", 215.0, 0.0, "hock", "stifle"),
+    ):
+        sx = 38.0 * np.sin(omega * t + phase)
+        lift = np.maximum(0.0, np.cos(omega * t + phase)) * 18.0
+        gt[:, k_idx[f"{pfx}_hoof"]] = np.column_stack([base_x + sx, 300.0 - lift])
+        gt[:, k_idx[f"{pfx}_{mid_key}"]] = np.column_stack([base_x + 0.55 * sx, 240.0 - 0.5 * lift])
+        gt[:, k_idx[f"{pfx}_{prox_key}"]] = np.column_stack([base_x + 0.18 * sx, 180.0 - 0.2 * lift])
+
+    corrupted = gt.copy()
+    confs = np.ones((n_frames, n_kpts), dtype=np.float64) * 0.95
+    # Inject two short 8-frame hindlimb micro-swaps (e.g. frames 18..25 and 54..61)
+    for lo, hi in ((18, 26), (54, 62)):
+        for lk, rk in (("lh_hoof", "rh_hoof"), ("lh_hock", "rh_hock"), ("lh_stifle", "rh_stifle")):
+            li, ri = k_idx[lk], k_idx[rk]
+            tmp = corrupted[lo:hi, li].copy()
+            corrupted[lo:hi, li] = corrupted[lo:hi, ri]
+            corrupted[lo:hi, ri] = tmp
+
+    fixed = EquinePoseExtractor._stabilize_contralateral_limbs(corrupted, conf_matrix=confs)
+    lh_err = np.sqrt(np.mean(np.sum((fixed[:, k_idx["lh_hoof"]] - gt[:, k_idx["lh_hoof"]]) ** 2, axis=1)))
+    rh_err = np.sqrt(np.mean(np.sum((fixed[:, k_idx["rh_hoof"]] - gt[:, k_idx["rh_hoof"]]) ** 2, axis=1)))
+    assert lh_err < 3.0
+    assert rh_err < 3.0
