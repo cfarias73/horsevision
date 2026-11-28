@@ -209,7 +209,7 @@ class EquinePoseExtractor:
         mean_sh_x = 0.5 * (raw_pts["l_shoulder"][0] + raw_pts["r_shoulder"][0])
         mean_sh_y = 0.5 * (raw_pts["l_shoulder"][1] + raw_pts["r_shoulder"][1])
         withers_x = 0.65 * raw_pts["neck"][0] + 0.35 * mean_sh_x
-        withers_y = min(raw_pts["neck"][1], raw_pts["tail_root"][1]) - 0.18 * max(0.0, mean_sh_y - raw_pts["neck"][1])
+        withers_y = raw_pts["neck"][1] - 0.16 * max(0.0, mean_sh_y - raw_pts["neck"][1])
         dlc["withers"] = (
             float(np.clip(withers_x, 0.0, w_frame - 1.0)),
             float(np.clip(withers_y, 0.0, h_frame - 1.0)),

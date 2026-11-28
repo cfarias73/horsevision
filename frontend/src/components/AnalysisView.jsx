@@ -116,51 +116,77 @@ function drawReticle(ctx, x, y, color, radius = 7.0) {
   ctx.restore();
 }
 
-function drawDorsalGoniometer(ctx, withersPx, hipPx) {
+function drawDorsalGoniometer(
+  ctx,
+  withersPx,
+  hipPx,
+  backFlexDeg = 0,
+  backRomDeg = 0,
+  minFlexDeg = -2,
+  maxFlexDeg = 2
+) {
   if (!withersPx || !hipPx) return;
   const span = Math.hypot(hipPx[0] - withersPx[0], hipPx[1] - withersPx[1]);
   if (span < 20) return;
 
-  // Center of circular ROM goniometer on thoracolumbar back between withers and hip
-  const backX = withersPx[0] + (hipPx[0] - withersPx[0]) * 0.45;
-  const backY = withersPx[1] + (hipPx[1] - withersPx[1]) * 0.45 + span * 0.065;
+  const cx = 0.5 * (withersPx[0] + hipPx[0]);
+  const cy = 0.5 * (withersPx[1] + hipPx[1]);
+  const dialRadius = Math.min(44, Math.max(26, span * 0.34));
+  const degToPx = dialRadius * 0.22;
 
-  // Dynamic deflection angle between withers -> mid-back and mid-back -> hip
-  const ux = withersPx[0] - backX;
-  const uy = withersPx[1] - backY;
-  const vx = hipPx[0] - backX;
-  const vy = hipPx[1] - backY;
-  const nu = Math.hypot(ux, uy);
-  const nv = Math.hypot(vx, vy);
-  let flexionDeg = 4.4;
-  if (nu > 1e-3 && nv > 1e-3) {
-    const cosA = Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (nu * nv)));
-    const internalDeg = (Math.acos(cosA) * 180) / Math.PI;
-    flexionDeg = Math.abs(180 - internalDeg);
-  }
-  const displayRom = flexionDeg.toFixed(1);
-  const dialRadius = Math.min(46, Math.max(28, span * 0.36));
+  const flex = Number.isFinite(Number(backFlexDeg)) ? Number(backFlexDeg) : 0;
+  const clampedFlex = Math.max(-4.2, Math.min(4.2, flex));
+  const vertexY = cy - clampedFlex * degToPx;
+  const maxClamped = Math.max(-4.2, Math.min(4.2, Number.isFinite(Number(maxFlexDeg)) ? Number(maxFlexDeg) : 2));
+  const minClamped = Math.max(-4.2, Math.min(4.2, Number.isFinite(Number(minFlexDeg)) ? Number(minFlexDeg) : -2));
+  const romDisplay = (Number.isFinite(Number(backRomDeg)) ? Number(backRomDeg) : 0).toFixed(1);
 
   ctx.save();
 
-  // Subtle chord reference line (withers -> hip)
+  // Clipped interior: ROM sweep band + live moving flexion/extension curve
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(4, dialRadius - 1), 0, Math.PI * 2);
+  ctx.clip();
+
+  const yTopSweep = cy - maxClamped * degToPx;
+  const yBotSweep = cy - minClamped * degToPx;
+  ctx.fillStyle = 'rgba(168, 85, 247, 0.14)';
+  ctx.fillRect(
+    cx - dialRadius,
+    Math.min(yTopSweep, yBotSweep),
+    dialRadius * 2,
+    Math.max(2, Math.abs(yBotSweep - yTopSweep))
+  );
+
+  ctx.beginPath();
+  ctx.moveTo(cx - dialRadius, cy);
+  ctx.quadraticCurveTo(cx, cy - clampedFlex * degToPx * 2.0, cx + dialRadius, cy);
+  ctx.lineTo(cx - dialRadius, cy);
+  ctx.closePath();
+  ctx.fillStyle = clampedFlex >= 0 ? 'rgba(0, 240, 255, 0.24)' : 'rgba(217, 70, 239, 0.24)';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(cx - dialRadius, cy);
+  ctx.quadraticCurveTo(cx, cy - clampedFlex * degToPx * 2.0, cx + dialRadius, cy);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+  ctx.restore();
+
+  // Subtle neutral chord reference line (withers -> hip)
   ctx.beginPath();
   ctx.moveTo(withersPx[0], withersPx[1]);
   ctx.lineTo(hipPx[0], hipPx[1]);
-  ctx.strokeStyle = 'rgba(192, 132, 252, 0.38)';
-  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = 'rgba(192, 132, 252, 0.32)';
+  ctx.lineWidth = 1.1;
   ctx.stroke();
 
-  // Translucent purple shaded zone at back center
-  ctx.beginPath();
-  ctx.ellipse(backX, backY, dialRadius * 0.62, dialRadius * 0.28, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(168, 85, 247, 0.22)';
-  ctx.fill();
-
-  // Anterior Cyan vector (withers -> center 0)
+  // Anterior Cyan vector (withers -> live flexion vertex)
   ctx.beginPath();
   ctx.moveTo(withersPx[0], withersPx[1]);
-  ctx.lineTo(backX, backY);
+  ctx.lineTo(cx, vertexY);
   ctx.strokeStyle = '#00F0FF';
   ctx.lineWidth = 2.4;
   ctx.lineCap = 'round';
@@ -168,9 +194,9 @@ function drawDorsalGoniometer(ctx, withersPx, hipPx) {
   ctx.shadowBlur = 4;
   ctx.stroke();
 
-  // Posterior Magenta vector (center 0 -> hip)
+  // Posterior Magenta vector (live flexion vertex -> hip)
   ctx.beginPath();
-  ctx.moveTo(backX, backY);
+  ctx.moveTo(cx, vertexY);
   ctx.lineTo(hipPx[0], hipPx[1]);
   ctx.strokeStyle = '#D946EF';
   ctx.lineWidth = 2.4;
@@ -179,40 +205,49 @@ function drawDorsalGoniometer(ctx, withersPx, hipPx) {
   ctx.shadowBlur = 4;
   ctx.stroke();
 
-  // Crisp white circular goniometer dial
+  // Crisp white-core live flexion vertex dot
   ctx.shadowBlur = 0;
   ctx.beginPath();
-  ctx.arc(backX, backY, dialRadius, 0, Math.PI * 2);
+  ctx.arc(cx, vertexY, 2.6, 0, Math.PI * 2);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fill();
+
+  // Crisp white circular goniometer dial
+  ctx.beginPath();
+  ctx.arc(cx, cy, dialRadius, 0, Math.PI * 2);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
-  // Subtle horizontal baseline inside circle
+  // Subtle horizontal 0° baseline inside circle
   ctx.beginPath();
-  ctx.moveTo(backX - dialRadius + 4, backY);
-  ctx.lineTo(backX + dialRadius - 4, backY);
+  ctx.moveTo(cx - dialRadius + 4, cy);
+  ctx.lineTo(cx + dialRadius - 4, cy);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
   ctx.lineWidth = 0.8;
   ctx.stroke();
 
-  // Vertical graduated scale labels (+2, +1, 0, -1, -2, -3, -4)
-  const scaleStep = dialRadius * 0.36;
-  const labels = ['+2', '+1', '0', '-1', '-2', '-3', '-4'];
-  const offsets = [-2, -1, 0, 1, 2, 3, 4];
-  ctx.font = '600 9px "JetBrains Mono", monospace';
+  // Symmetric vertical graduated scale labels (+4 to -4 inside dial)
+  const labels = ['+4', '+3', '+2', '+1', '0', '-1', '-2', '-3', '-4'];
+  const offsets = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
+  ctx.font = '600 8px "JetBrains Mono", monospace';
   ctx.fillStyle = '#FFFFFF';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.shadowColor = 'rgba(0,0,0,0.85)';
   ctx.shadowBlur = 3;
   for (let i = 0; i < labels.length; i += 1) {
-    ctx.fillText(labels[i], backX, backY + offsets[i] * scaleStep);
+    ctx.fillText(labels[i], cx, cy + offsets[i] * degToPx);
   }
 
-  // Live ROM readout top-right of circle
+  // Real calibrated ROM & live flexion readout top-right of circle
+  ctx.font = '600 9px "JetBrains Mono", monospace';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'bottom';
-  ctx.fillText(`ROM ${displayRom}°`, backX + dialRadius * 0.42, backY - dialRadius + 2);
+  ctx.fillText(`ROM ${romDisplay}°`, cx + dialRadius * 0.42, cy - dialRadius + 2);
+  ctx.font = '600 8px "JetBrains Mono", monospace';
+  ctx.fillStyle = clampedFlex >= 0 ? '#67E8F9' : '#F0ABFC';
+  ctx.fillText(`${flex >= 0 ? '+' : ''}${flex.toFixed(1)}°`, cx + dialRadius * 0.42, cy - dialRadius + 12);
   ctx.restore();
 }
 
@@ -593,7 +628,15 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
 
         // 4. Dorsal ROM Protractor Dial (centered on thoracolumbar back)
         if (kptsPx.withers && kptsPx.hip) {
-          drawDorsalGoniometer(ctx, kptsPx.withers, kptsPx.hip);
+          drawDorsalGoniometer(
+            ctx,
+            kptsPx.withers,
+            kptsPx.hip,
+            frame.live_metrics?.back_flexion_deg ?? 0,
+            analysisData.kinematics_summary?.back_rom_deg ?? analysisData.kinematics_summary?.rom_deg ?? 0,
+            analysisData.kinematics_summary?.back_flexion_min_deg,
+            analysisData.kinematics_summary?.back_flexion_max_deg
+          );
         }
       }
 

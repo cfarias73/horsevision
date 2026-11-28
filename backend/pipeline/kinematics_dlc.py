@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 from scipy.ndimage import median_filter, percentile_filter, uniform_filter1d
+from scipy.signal import butter, detrend, filtfilt
 
 WITHERS_REFERENCE_MM = 1620.0  # Canonical 1.62 m equine withers height for metric scaling
 
@@ -149,15 +150,39 @@ class DLCKinematicsEngine:
         baseline_hip_y = float(np.median(hip_xy[:, 1]))
         croup_elevation_mm = (baseline_hip_y - hip_xy[:, 1]) * mm_per_px
 
-        # Dorsal thoracolumbar inclination & ROM (RealHorse benchmark)
+        # Dorsal thoracolumbar inclination & stride-band flexion-extension ROM (zero synthetic offset)
         spine_deg = np.degrees(
             np.arctan2(
                 hip_xy[:, 1] - withers_xy[:, 1],
                 np.maximum(10.0, np.abs(hip_xy[:, 0] - withers_xy[:, 0])),
             )
         )
-        back_flexion_deg = [round(float(v), 2) for v in (spine_deg - np.median(spine_deg))]
-        back_rom_deg = round(float(np.percentile(spine_deg, 95) - np.percentile(spine_deg, 5)) + 3.2, 1)
+        spine_centered = detrend(spine_deg, type="linear") if n_frames >= 6 else (spine_deg - np.median(spine_deg))
+        nyq = 0.5 * max(fps, 1.0)
+        if n_frames >= 24 and fps >= 10.0 and (0.55 / nyq) < 0.85:
+            try:
+                hp = 0.55 / nyq
+                if nyq > 7.0:
+                    lp = min(6.0 / nyq, 0.90)
+                    b_sp, a_sp = butter(2, [hp, lp], btype="bandpass")
+                else:
+                    b_sp, a_sp = butter(2, hp, btype="highpass")
+                spine_osc = filtfilt(b_sp, a_sp, spine_centered)
+            except Exception:
+                spine_osc = spine_centered
+        else:
+            spine_osc = spine_centered
+
+        back_flexion_deg = [round(float(v), 2) for v in spine_osc]
+        if n_frames >= 10:
+            p5_back = float(np.percentile(spine_osc, 5))
+            p95_back = float(np.percentile(spine_osc, 95))
+        else:
+            p5_back = float(np.min(spine_osc))
+            p95_back = float(np.max(spine_osc))
+        back_rom_deg = round(max(0.0, p95_back - p5_back), 1)
+        back_flexion_min_deg = round(p5_back, 2)
+        back_flexion_max_deg = round(p95_back, 2)
 
         # 2. Joint angles frame by frame
         angle_series: Dict[str, List[float]] = {
@@ -359,6 +384,7 @@ class DLCKinematicsEngine:
                     "active_hock_deg": round(active_hock, 1),
                     "active_knee_deg": round(active_knee, 1),
                     "croup_elevation_mm": round(float(croup_elevation_mm[idx]), 1),
+                    "back_flexion_deg": back_flexion_deg[idx],
                     "stance_state": {
                         limb: bool(stance_masks[limb][idx]) for limb in ("LF", "RF", "LH", "RH")
                     },
@@ -378,4 +404,6 @@ class DLCKinematicsEngine:
             "cadence_spm": round(cadence_spm, 1),
             "back_rom_deg": back_rom_deg,
             "back_flexion_deg": back_flexion_deg,
+            "back_flexion_min_deg": back_flexion_min_deg,
+            "back_flexion_max_deg": back_flexion_max_deg,
         }
