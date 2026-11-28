@@ -325,17 +325,19 @@ class RHDAQualityGate:
         frame_w: int,
         frame_h: int,
         pad_frac: float = 0.12,
+        pad_bottom_frac: Optional[float] = None,
     ) -> Tuple[int, int, int, int]:
         x1, y1, x2, y2 = bbox
         bw = x2 - x1
         bh = y2 - y1
         px = int(round(bw * pad_frac))
-        py = int(round(bh * pad_frac))
+        py_top = int(round(bh * pad_frac))
+        py_bot = int(round(bh * (pad_bottom_frac if pad_bottom_frac is not None else max(pad_frac, 0.22))))
         return (
             max(0, x1 - px),
-            max(0, y1 - py),
+            max(0, y1 - py_top),
             min(frame_w, x2 + px),
-            min(frame_h, y2 + py),
+            min(frame_h, y2 + py_bot),
         )
 
     def process_single_frame(

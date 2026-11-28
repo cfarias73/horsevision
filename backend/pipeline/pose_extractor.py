@@ -531,6 +531,38 @@ class EquinePoseExtractor:
                 outliers = np.hypot(coords[:, ki, 0] - mx, coords[:, ki, 1] - my) > (0.18 * h_scale)
                 interpolate_masked_runs(ki, outliers, max_run=3)
 
+        # 5b. Anatomical rigid-cannon distal hoof floor (prevents SimCC paw sliding up onto the cannon)
+        if n_frames >= 10:
+            torso_len = np.hypot(
+                coords[:, k_idx["withers"], 0] - coords[:, k_idx["hip"], 0],
+                coords[:, k_idx["withers"], 1] - coords[:, k_idx["hip"], 1],
+            )
+            scale_win = min(15, n_frames) if min(15, n_frames) % 2 == 1 else max(1, min(15, n_frames) - 1)
+            scale_t = np.maximum(median_filter(torso_len, size=scale_win), 20.0)
+            for pair_specs in (
+                (("lf", "knee"), ("rf", "knee")),
+                (("lh", "hock"), ("rh", "hock")),
+            ):
+                ratios = []
+                for pfx, mid_k in pair_specs:
+                    mi, hi = k_idx[f"{pfx}_{mid_k}"], k_idx[f"{pfx}_hoof"]
+                    seg_len = np.hypot(coords[:, hi, 0] - coords[:, mi, 0], coords[:, hi, 1] - coords[:, mi, 1])
+                    ratios.append(seg_len / scale_t)
+                all_r = np.concatenate(ratios)
+                r_ref = float(np.percentile(all_r, 80))
+                if r_ref > 0.12:
+                    min_r = 0.86 * r_ref
+                    for pfx, mid_k in pair_specs:
+                        mi, hi = k_idx[f"{pfx}_{mid_k}"], k_idx[f"{pfx}_hoof"]
+                        vec = coords[:, hi, :] - coords[:, mi, :]
+                        seg_len = np.hypot(vec[:, 0], vec[:, 1])
+                        short = (seg_len > 4.0) & (seg_len < (min_r * scale_t)) & (~turn_frames)
+                        if np.any(short):
+                            target_len = 0.88 * r_ref * scale_t[short]
+                            gain = np.minimum(target_len / seg_len[short], 1.45)
+                            coords[short, hi, 0] = coords[short, mi, 0] + vec[short, 0] * gain
+                            coords[short, hi, 1] = coords[short, mi, 1] + vec[short, 1] * gain
+
         # 6. Recompute derived fetlocks with anatomical caudal pastern angle
         for pfx, mid_key, w_mid in (
             ("lf", "knee", 0.35),

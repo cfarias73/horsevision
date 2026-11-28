@@ -419,3 +419,48 @@ def test_viterbi_prevents_crossover_bounce_and_uses_diagonal_trot_prior():
     assert rh_err < 3.0
     lh_behind_frac = float(np.mean(fixed[:, k_idx["lh_hoof"], 0] < fixed[:, k_idx["rh_hoof"], 0]))
     assert 0.35 <= lh_behind_frac <= 0.65
+
+
+def test_distal_cannon_floor_restores_retracted_hoof():
+    """Restores distal hoof position when SimCC paw slides upward along the cannon bone."""
+    n_frames = 40
+    n_kpts = len(DLC_KEYPOINT_NAMES)
+    k_idx = {k: i for i, k in enumerate(DLC_KEYPOINT_NAMES)}
+    gt = np.zeros((n_frames, n_kpts, 2), dtype=np.float64)
+    t = np.arange(n_frames, dtype=np.float64)
+    omega = 2.0 * math.pi / 20.0
+
+    gt[:, k_idx["nostrils"]] = np.column_stack([np.full(n_frames, 430.0), np.full(n_frames, 145.0)])
+    gt[:, k_idx["poll"]] = np.column_stack([np.full(n_frames, 405.0), np.full(n_frames, 110.0)])
+    gt[:, k_idx["withers"]] = np.column_stack([np.full(n_frames, 345.0), np.full(n_frames, 130.0)])
+    gt[:, k_idx["hip"]] = np.column_stack([np.full(n_frames, 215.0), np.full(n_frames, 132.0)])
+
+    for pfx, base_x, phase, mid_key, prox_key in (
+        ("lf", 345.0, 0.0, "knee", "shoulder"),
+        ("rf", 345.0, math.pi, "knee", "shoulder"),
+        ("lh", 215.0, math.pi, "hock", "stifle"),
+        ("rh", 215.0, 0.0, "hock", "stifle"),
+    ):
+        sx = 30.0 * np.sin(omega * t + phase)
+        gt[:, k_idx[f"{pfx}_{prox_key}"]] = np.column_stack([base_x + 0.15 * sx, np.full(n_frames, 180.0)])
+        gt[:, k_idx[f"{pfx}_{mid_key}"]] = np.column_stack([base_x + 0.50 * sx, np.full(n_frames, 240.0)])
+        # Keep rigid cannon length = 60px below hock/knee
+        dx_c = 0.50 * sx
+        dy_c = np.sqrt(np.maximum(1.0, 60.0**2 - dx_c**2))
+        gt[:, k_idx[f"{pfx}_hoof"]] = np.column_stack([base_x + 0.50 * sx + dx_c * 0.4, 240.0 + dy_c])
+        gt[:, k_idx[f"{pfx}_fetlock"]] = 0.32 * gt[:, k_idx[f"{pfx}_{mid_key}"]] + 0.68 * gt[:, k_idx[f"{pfx}_hoof"]]
+
+    corrupted = gt.copy()
+    hi, mi = k_idx["lh_hoof"], k_idx["lh_hock"]
+    # Slide lh_hoof 35% up the cannon bone on frames 15..19
+    corrupted[15:20, hi] = corrupted[15:20, mi] + 0.65 * (corrupted[15:20, hi] - corrupted[15:20, mi])
+
+    confs = np.ones((n_frames, n_kpts), dtype=np.float64) * 0.90
+    fixed = EquinePoseExtractor._stabilize_contralateral_limbs(corrupted, conf_matrix=confs)
+
+    ref_len = float(np.median(np.hypot(gt[:, hi, 0] - gt[:, mi, 0], gt[:, hi, 1] - gt[:, mi, 1])))
+    fixed_lens = np.hypot(fixed[15:20, hi, 0] - fixed[15:20, mi, 0], fixed[15:20, hi, 1] - fixed[15:20, mi, 1])
+    assert float(np.min(fixed_lens)) >= 0.85 * ref_len
+    # Normal frames should stay untouched (within < 1px)
+    normal_err = np.max(np.hypot(fixed[0:10, hi, 0] - gt[0:10, hi, 0], fixed[0:10, hi, 1] - gt[0:10, hi, 1]))
+    assert float(normal_err) < 1.0
