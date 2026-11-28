@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import AIClinicalReport from './AIClinicalReport';
 import SymmetryBarCard from './SymmetryBarCard';
+import LamenessEstimateCard from './LamenessEstimateCard';
 import ProgressTracker from './ProgressTracker';
 import HorseEvolutionChart from './HorseEvolutionChart';
 
@@ -526,9 +527,10 @@ export default function ReportView({
         />
       </section>
 
-      {/* Section C: RealHorse / EVJ Validated Symmetry Bars (Front vs Hind) */}
-      <section>
+      {/* Section C: RealHorse / EVJ Validated Symmetry Bars (Front vs Hind) & Lameness Estimate */}
+      <section className="flex flex-col gap-3">
         <SymmetryBarCard symmetryReport={sym} />
+        <LamenessEstimateCard symmetryReport={sym} limbs={limbs} />
       </section>
 
       {/* 2x2 Limb Breakdown Grid (LF, RF, LH, RH) */}

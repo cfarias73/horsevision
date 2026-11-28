@@ -24,6 +24,11 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
   - Selector superior reordenado de izquierda a derecha: **`[ Telemetría & Video | Diagnóstico IA ]`**.
   - Badge compacto **`Score/100`** en el banner del visor junto al botón **`Ver Resultados`**.
   - `<AnalysisView>` con `key` por `session_id`/`video_url`, `video.load()` al cambiar de sesión y reproducción/scrubbing de solo telemetría si el MP4 de una sesión antigua ya fue limpiado del servidor.
+  - **`Gráfica de Asimetría` desplegada por defecto** (`showSymmetryBars = true`) y corrección de consistencia entre fase dominante (`Impacto` vs `Impulso`), extremidad afectada y color/altura de barras en `appstore/src/product/components/SymmetryBarCard.jsx`.
+- **Nuevo recuadro `Diagnóstico Estimado de Cojera` (AAEP 0–5 orientativo + Impacto vs. Impulso)** en `appstore/src/product/components/LamenessEstimateCard.jsx`, `AnalysisView.jsx` y `ReportView.jsx`:
+  - Muestra grado estimado **AAEP 0/5–4/5** con barra segmentada de 5 niveles, extremidad sospechosa, clasificación clínica (**De Impacto ΔYmin**, **De Impulso ΔYmax**, **Mixta** o **Equilibrada**), aviso de posible compensación en el otro tercio y comparativa visual de `Impacto` vs `Impulso`.
+- **Eje X limpio y sin traslapes en `Evolución Temporal`** (`appstore/src/product/components/HorseEvolutionChart.jsx`):
+  - Selección inteligente de máximo 4 etiquetas en el eje X con separación mínima horizontal (muestra hora si todas las sesiones son del mismo día o fecha corta `DD mes`), etiquetas numéricas despejadas en series densas, hit-target táctil ampliado y barra inferior de lectura al tocar/pasar el cursor.
 
 ---
 
@@ -37,7 +42,8 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
    npx cap sync ios
    ```
 4. **Probar en simulador / iPhone físico** cargando un video lateral y verificando:
-   - Que al terminar el análisis abra directo en **Telemetría & Video** (pestaña izquierda) con la pastilla **`Score/100`** junto a **`Ver Resultados`**, y al tocar **`Ver Resultados`** o **`Diagnóstico IA`** pase al reporte completo.
+   - Que al terminar el análisis abra directo en **Telemetría & Video** (pestaña izquierda) con la pastilla **`Score/100`** junto a **`Ver Resultados`**, con **`Gráfica de Asimetría`** y **`Diagnóstico Estimado de Cojera`** desplegados por defecto, y al tocar **`Ver Resultados`** o **`Diagnóstico IA`** pase al reporte completo.
+   - Que en **Evolución Temporal** con 14+ sesiones las fechas del eje X se lean limpias sin encimarse.
    - Que el círculo dorsal muestre escala `+4` a `-4` limpia dentro del aro, `ROM` real distinto de `14.9°`, y curva moviéndose suavemente al ritmo del trote.
    - Que las 4 extremidades alternen limpiamente sin líneas cruzadas y con los marcadores sobre las pezuñas.
 5. **Archivar y enviar a App Store Connect** desde `appstore/ios/App/App.xcworkspace` (`Product → Archive → Distribute App`).

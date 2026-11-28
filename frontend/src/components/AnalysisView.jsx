@@ -12,8 +12,10 @@ import {
   Layers,
   RotateCcw,
   BarChart2,
+  Stethoscope,
 } from 'lucide-react';
 import SymmetryBarCard from './SymmetryBarCard';
+import LamenessEstimateCard from './LamenessEstimateCard';
 
 /**
  * Equine anatomical palette matching RealHorse / Sleip / EquiMoves:
@@ -328,7 +330,8 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
   const [autoCrop, setAutoCrop] = useState(true);
   const [currentFrameIdx, setCurrentFrameIdx] = useState(0);
   const [videoAspect, setVideoAspect] = useState(null);
-  const [showSymmetryBars, setShowSymmetryBars] = useState(false);
+  const [showSymmetryBars, setShowSymmetryBars] = useState(true);
+  const [showLamenessCard, setShowLamenessCard] = useState(true);
   const [videoError, setVideoError] = useState(false);
 
   const frames = analysisData.frames || [];
@@ -1337,6 +1340,37 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
         {showSymmetryBars && (
           <div className="view-enter">
             <SymmetryBarCard symmetryReport={analysisData.symmetry_report} compact />
+          </div>
+        )}
+      </div>
+
+      {/* Estimated Lameness Diagnosis Card Toggle (AAEP + Impact vs Push-off) */}
+      <div className="flex flex-col gap-2">
+        <button
+          type="button"
+          onClick={() => setShowLamenessCard((v) => !v)}
+          className={`w-full py-2.5 px-3.5 rounded-[16px] border font-mono text-[11px] font-bold flex items-center justify-between card-3d-interactive transition-all shadow-md ${
+            showLamenessCard
+              ? 'border-[#0D3F2E] text-slate-900 dark:text-white bg-[#0D3F2E]/5 dark:bg-[#00F0FF]/10'
+              : 'text-slate-800 dark:text-zinc-300'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Stethoscope className="w-4 h-4 text-[#0D3F2E] dark:text-[#00F0FF]" />
+            <span>Diagnóstico Estimado de Cojera</span>
+          </span>
+          <span className="font-mono text-[9px] px-2 py-0.5 rounded-full bg-[#0D3F2E]/10 dark:bg-cyan-500/20 text-[#0D3F2E] dark:text-cyan-400 border border-[#0D3F2E]/20 dark:border-cyan-500/30 font-semibold">
+            {showLamenessCard ? 'Ocultar' : 'Ver'}
+          </span>
+        </button>
+
+        {showLamenessCard && (
+          <div className="view-enter">
+            <LamenessEstimateCard
+              symmetryReport={analysisData.symmetry_report}
+              limbs={analysisData.limbs}
+              compact
+            />
           </div>
         )}
       </div>

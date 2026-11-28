@@ -36,9 +36,22 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
   const currentImpactAsym = isFront ? foreImpact : hindImpact;
   const currentPushoffAsym = isFront ? forePushoff : hindPushoff;
 
-  // Determine which side is more affected based on excursions
+  // Determine which side is more affected based on clinical finding or excursions
   const leftExc = isFront ? foreLeftExc : hindLeftExc;
   const rightExc = isFront ? foreRightExc : hindRightExc;
+  const affectedCode = typeof sym.affected_limb === 'string' ? sym.affected_limb.toUpperCase() : '';
+  const tabMatchesAffected = isFront
+    ? affectedCode === 'LF' || affectedCode === 'RF'
+    : affectedCode === 'LH' || affectedCode === 'RH';
+  const affectedSide = tabMatchesAffected
+    ? affectedCode.startsWith('L')
+      ? 'left'
+      : 'right'
+    : leftExc <= rightExc
+    ? 'left'
+    : 'right';
+  const sideLabel = affectedSide === 'left' ? 'izquierdo' : 'derecho';
+  const regionLabel = isFront ? 'miembro anterior' : 'miembro posterior';
 
   // Compute bar heights (mm). Base reference max 60mm
   const maxScale = Math.max(50, leftExc, rightExc, 55);
@@ -50,36 +63,44 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
     return { bg: 'bg-[#EF4444]', hex: '#EF4444', label: 'Cojera / Asimétrico' };
   };
 
-  const impactStatus = getStatusColor(currentImpactAsym);
-  const pushoffStatus = getStatusColor(currentPushoffAsym);
+  const impactVal = Number(currentImpactAsym) || 0;
+  const pushoffVal = Number(currentPushoffAsym) || 0;
+  const impactStatus = getStatusColor(impactVal);
+  const pushoffStatus = getStatusColor(pushoffVal);
+  const worstAsym = Math.max(impactVal, pushoffVal);
+  const bannerStatus = getStatusColor(worstAsym);
 
-  // Clinical Summary Text (identical to RealHorse format)
+  // Clinical Summary Text matching dominant phase and affected limb
   let bannerText = '';
-  if (isFront) {
-    if (currentImpactAsym < 6 && currentPushoffAsym < 6) {
-      bannerText = 'Simetría anterior óptima. Sin asimetrías de cabeza o nuca.';
-    } else if (currentImpactAsym >= currentPushoffAsym) {
-      bannerText = `Asimetría de impacto en tercio anterior (${foreImpact} mm ΔYmin).`;
-    } else {
-      bannerText = `Asimetría de empuje/despegue en tercio anterior (${forePushoff} mm ΔYmax).`;
-    }
+  const minAsym = Math.min(impactVal, pushoffVal);
+  const severityWord = worstAsym > 12 ? 'moderada' : 'leve';
+  if (impactVal < 6 && pushoffVal < 6) {
+    bannerText = isFront
+      ? 'Simetría anterior óptima. Sin asimetrías de cabeza o nuca.'
+      : 'Simetría posterior óptima. Propulsión equilibrada en ambos miembros.';
+  } else if (impactVal >= 6 && pushoffVal >= 6 && worstAsym / Math.max(minAsym, 0.1) < 1.35) {
+    bannerText = `Asimetría mixta (impacto e impulso) en ${regionLabel} ${sideLabel} (ΔYmin ${impactVal.toFixed(1)} mm · ΔYmax ${pushoffVal.toFixed(1)} mm).`;
+  } else if (impactVal >= pushoffVal) {
+    bannerText = `Asimetría ${severityWord} de impacto en ${regionLabel} ${sideLabel} (${impactVal.toFixed(1)} mm ΔYmin).`;
   } else {
-    if (currentImpactAsym < 6 && currentPushoffAsym < 6) {
-      bannerText = 'Simetría posterior óptima. Propulsión equilibrada en ambos miembros.';
-    } else if (currentPushoffAsym >= 9 || currentImpactAsym >= 12) {
-      bannerText = `Asimetría moderada de empuje en miembro posterior izquierdo (${hindPushoff} mm).`;
-    } else {
-      bannerText = `Asimetría leve de impacto en miembros posteriores (${hindImpact} mm).`;
-    }
+    bannerText = `Asimetría ${severityWord} de impulso en ${regionLabel} ${sideLabel} (${pushoffVal.toFixed(1)} mm ΔYmax).`;
   }
 
-  // Bar height percentages
+  // Bar height percentages and colors
   const impactLeftPct = Math.min(100, Math.max(15, (leftExc / maxScale) * 100));
   const impactRightPct = Math.min(100, Math.max(15, (rightExc / maxScale) * 100));
-  
-  // For push-off, compute slightly shifted proportions matching propulsion
-  const pushoffLeftPct = Math.min(100, Math.max(15, ((leftExc - (currentPushoffAsym * 0.5)) / maxScale) * 100));
-  const pushoffRightPct = Math.min(100, Math.max(15, ((rightExc + (currentPushoffAsym * 0.5)) / maxScale) * 100));
+  const impactLeftColor = affectedSide === 'left' ? impactStatus.hex : '#10B981';
+  const impactRightColor = affectedSide === 'right' ? impactStatus.hex : '#10B981';
+
+  // For push-off, compute slightly shifted proportions matching propulsion on the affected side
+  const pushoffLeftRaw = affectedSide === 'left' ? leftExc - pushoffVal * 0.5 : leftExc + pushoffVal * 0.5;
+  const pushoffRightRaw = affectedSide === 'right' ? rightExc - pushoffVal * 0.5 : rightExc + pushoffVal * 0.5;
+  const pushoffLeftPct = Math.min(100, Math.max(15, (pushoffLeftRaw / maxScale) * 100));
+  const pushoffRightPct = Math.min(100, Math.max(15, (pushoffRightRaw / maxScale) * 100));
+  const pushoffLeftLabelVal = affectedSide === 'left' ? Math.max(1, leftExc - pushoffVal * 0.4) : leftExc;
+  const pushoffRightLabelVal = affectedSide === 'right' ? Math.max(1, rightExc - pushoffVal * 0.4) : rightExc;
+  const pushoffLeftColor = affectedSide === 'left' ? pushoffStatus.hex : '#10B981';
+  const pushoffRightColor = affectedSide === 'right' ? pushoffStatus.hex : '#10B981';
 
   return (
     <div className={`rounded-[22px] card-3d p-4 flex flex-col gap-3 shadow-md ${compact ? 'text-[11px]' : ''}`}>
@@ -119,11 +140,11 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
       <div className="rounded-[14px] bg-slate-100 dark:bg-[#1C1C21] border border-slate-200 dark:border-[#2D2D33] p-2.5 flex items-center gap-2.5 shadow-sm">
         <div
           className="w-6 h-6 rounded-full flex items-center justify-center shrink-0"
-          style={{ backgroundColor: `${pushoffStatus.hex}22`, color: pushoffStatus.hex }}
+          style={{ backgroundColor: `${bannerStatus.hex}22`, color: bannerStatus.hex }}
         >
-          {pushoffStatus.hex === '#10B981' ? (
+          {bannerStatus.hex === '#10B981' ? (
             <CheckCircle2 className="w-3.5 h-3.5" />
-          ) : pushoffStatus.hex === '#F59E0B' ? (
+          ) : bannerStatus.hex === '#F59E0B' ? (
             <AlertTriangle className="w-3.5 h-3.5" />
           ) : (
             <ShieldAlert className="w-3.5 h-3.5" />
@@ -165,7 +186,7 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
                   className="w-full rounded-t-md transition-all duration-500 shadow-md"
                   style={{
                     height: `${impactLeftPct}%`,
-                    backgroundColor: impactStatus.hex,
+                    backgroundColor: impactLeftColor,
                   }}
                 />
               </div>
@@ -184,7 +205,7 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
                   className="w-full rounded-t-md transition-all duration-500 shadow-md"
                   style={{
                     height: `${impactRightPct}%`,
-                    backgroundColor: '#10B981',
+                    backgroundColor: impactRightColor,
                   }}
                 />
               </div>
@@ -217,14 +238,14 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
             {/* Left Limb Bar */}
             <div className="flex flex-col items-center gap-1 z-10 w-9">
               <span className="font-mono text-[10px] text-slate-500 dark:text-zinc-400 font-semibold tabular-nums">
-                {Math.round(leftExc - currentPushoffAsym * 0.4)}
+                {Math.round(pushoffLeftLabelVal)}
               </span>
               <div className="w-full bg-slate-200 dark:bg-[#1A1A20] rounded-t-lg overflow-hidden flex items-end h-20 p-0.5">
                 <div
                   className="w-full rounded-t-md transition-all duration-500 shadow-md"
                   style={{
                     height: `${pushoffLeftPct}%`,
-                    backgroundColor: pushoffStatus.hex,
+                    backgroundColor: pushoffLeftColor,
                   }}
                 />
               </div>
@@ -236,14 +257,14 @@ export default function SymmetryBarCard({ symmetryReport, compact = false }) {
             {/* Right Limb Bar */}
             <div className="flex flex-col items-center gap-1 z-10 w-9">
               <span className="font-mono text-[10px] text-slate-500 dark:text-zinc-400 font-semibold tabular-nums">
-                {Math.round(rightExc)}
+                {Math.round(pushoffRightLabelVal)}
               </span>
               <div className="w-full bg-slate-200 dark:bg-[#1A1A20] rounded-t-lg overflow-hidden flex items-end h-20 p-0.5">
                 <div
                   className="w-full rounded-t-md transition-all duration-500 shadow-md"
                   style={{
                     height: `${pushoffRightPct}%`,
-                    backgroundColor: '#10B981',
+                    backgroundColor: pushoffRightColor,
                   }}
                 />
               </div>
