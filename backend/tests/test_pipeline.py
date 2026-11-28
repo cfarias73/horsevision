@@ -102,3 +102,159 @@ def test_full_pipeline_asymmetric_lh_lameness():
     assert sym["posterior_asymmetry_pct"] > 15.0
     assert sym["affected_limb"] == "LH"
     assert any(f["affected_limb"] == "LH" for f in sym["findings"])
+
+
+def test_viterbi_limb_tracker_prevents_crossover_swaps():
+    n_frames = 90
+    n_kpts = len(DLC_KEYPOINT_NAMES)
+    k_idx = {k: i for i, k in enumerate(DLC_KEYPOINT_NAMES)}
+    gt = np.zeros((n_frames, n_kpts, 2), dtype=np.float64)
+    t = np.arange(n_frames, dtype=np.float64)
+    omega = 2.0 * math.pi / 24.0  # 24-frame stride cycle
+
+    # Axial trunk
+    gt[:, k_idx["nostrils"]] = np.column_stack([np.full(n_frames, 430.0), np.full(n_frames, 145.0)])
+    gt[:, k_idx["poll"]] = np.column_stack([np.full(n_frames, 405.0), np.full(n_frames, 110.0)])
+    gt[:, k_idx["withers"]] = np.column_stack([np.full(n_frames, 345.0), np.full(n_frames, 130.0)])
+    gt[:, k_idx["hip"]] = np.column_stack([np.full(n_frames, 215.0), np.full(n_frames, 132.0)])
+
+    # Diagonal trot: LF & RH at phase 0, RF & LH at phase pi
+    for pfx, base_x, phase, mid_key, prox_key in (
+        ("lf", 345.0, 0.0, "knee", "shoulder"),
+        ("rf", 345.0, math.pi, "knee", "shoulder"),
+        ("lh", 215.0, math.pi, "hock", "stifle"),
+        ("rh", 215.0, 0.0, "hock", "stifle"),
+    ):
+        swing_x = 38.0 * np.sin(omega * t + phase)
+        lift_y = np.maximum(0.0, np.cos(omega * t + phase)) * 18.0
+        hoof_x = base_x + swing_x
+        hoof_y = 300.0 - lift_y
+        mid_x = base_x + 0.55 * swing_x + (-6.0 if pfx.endswith("h") else 4.0)
+        mid_y = 240.0 - 0.5 * lift_y
+        prox_x = base_x + 0.18 * swing_x
+        prox_y = 180.0 - 0.2 * lift_y
+        gt[:, k_idx[f"{pfx}_hoof"]] = np.column_stack([hoof_x, hoof_y])
+        gt[:, k_idx[f"{pfx}_{mid_key}"]] = np.column_stack([mid_x, mid_y])
+        gt[:, k_idx[f"{pfx}_{prox_key}"]] = np.column_stack([prox_x, prox_y])
+
+    corrupted = gt.copy()
+    confs = np.ones((n_frames, n_kpts), dtype=np.float64) * 0.95
+
+    # Inject 20-frame raw L/R swap on hindlimb chain (frames 30..49)
+    for lk, rk in (("lh_hoof", "rh_hoof"), ("lh_hock", "rh_hock"), ("lh_stifle", "rh_stifle")):
+        li, ri = k_idx[lk], k_idx[rk]
+        tmp = corrupted[30:50, li].copy()
+        corrupted[30:50, li] = corrupted[30:50, ri]
+        corrupted[30:50, ri] = tmp
+
+    # Inject 3-frame crossover collapse onto near limb (RH) with dropped far confidence (frames 14..16)
+    corrupted[14:17, k_idx["lh_hoof"]] = corrupted[14:17, k_idx["rh_hoof"]]
+    confs[14:17, k_idx["lh_hoof"]] = 0.35
+
+    # Inject 1-frame 80px outlier spike on rh_hock (frame 65)
+    corrupted[65, k_idx["rh_hock"], 0] += 80.0
+
+    fixed = EquinePoseExtractor._stabilize_contralateral_limbs(corrupted, conf_matrix=confs)
+
+    lh_err = np.sqrt(np.mean(np.sum((fixed[:, k_idx["lh_hoof"]] - gt[:, k_idx["lh_hoof"]]) ** 2, axis=1)))
+    rh_err = np.sqrt(np.mean(np.sum((fixed[:, k_idx["rh_hoof"]] - gt[:, k_idx["rh_hoof"]]) ** 2, axis=1)))
+    hock_spike_err = float(np.linalg.norm(fixed[65, k_idx["rh_hock"]] - gt[65, k_idx["rh_hock"]]))
+    assert lh_err < 5.0
+    assert rh_err < 5.0
+    assert hock_spike_err < 5.0
+
+
+def test_rolling_ground_stance_under_camera_drift():
+    n_frames = 120
+    fps = 30.0
+    t = np.arange(n_frames, dtype=np.float64)
+    omega = 2.0 * math.pi * 1.45 / fps  # 1.45 Hz stride frequency
+    drift_y = 22.5 * np.sin(2.0 * math.pi * 0.22 * t / fps)  # 45px peak-to-peak slow handheld camera drift
+
+    poses = []
+    for idx in range(n_frames):
+        dy = float(drift_y[idx])
+        bounce_y = -6.0 * math.cos(2.0 * omega * t[idx])  # symmetric 2*f1 trot bounce
+        kpts = {
+            "poll": [405.0, 110.0 + dy + bounce_y],
+            "nostrils": [430.0, 145.0 + dy + bounce_y],
+            "withers": [345.0, 130.0 + dy + bounce_y],
+            "hip": [215.0, 132.0 + dy + bounce_y],
+        }
+        for pfx, base_x, phase, mid_key, prox_key in (
+            ("lf", 345.0, 0.0, "knee", "shoulder"),
+            ("rf", 345.0, math.pi, "knee", "shoulder"),
+            ("lh", 215.0, math.pi, "hock", "stifle"),
+            ("rh", 215.0, 0.0, "hock", "stifle"),
+        ):
+            sx = 40.0 * math.sin(omega * t[idx] + phase)
+            lift = max(0.0, math.cos(omega * t[idx] + phase)) * 24.0
+            kpts[f"{pfx}_hoof"] = [base_x + sx, 300.0 + dy - lift]
+            kpts[f"{pfx}_fetlock"] = [base_x + 0.85 * sx, 282.0 + dy - 0.8 * lift]
+            kpts[f"{pfx}_{mid_key}"] = [base_x + 0.55 * sx, 240.0 + dy - 0.5 * lift]
+            kpts[f"{pfx}_{prox_key}"] = [base_x + 0.2 * sx, 180.0 + dy - 0.2 * lift]
+
+        poses.append({"frame_index": idx, "keypoints_px": kpts, "keypoints_norm": {}, "confidence": {}})
+
+    kin = DLCKinematicsEngine().analyze(poses, fps=fps, facing_direction="right")
+    for limb in ("LF", "RF", "LH", "RH"):
+        assert len(kin["limb_phases"][limb]["stance_intervals"]) >= 3
+        assert kin["limb_phases"][limb]["stance_ms"] > 180.0
+
+    from pipeline.symmetry_engine import EquineSymmetryEngine
+
+    sym = EquineSymmetryEngine().analyze(poses, kin, {"pass_rate_pct": 100.0}, fps=fps)
+    rep = sym["symmetry_report"]
+    assert rep["head_nod_mm"] < 15.0
+    assert rep["pelvic_asymmetry_mm"] < 15.0
+
+
+def test_per_frame_facing_handles_uturn_back_and_forth():
+    n_frames = 120
+    fps = 30.0
+    n_kpts = len(DLC_KEYPOINT_NAMES)
+    k_idx = {k: i for i, k in enumerate(DLC_KEYPOINT_NAMES)}
+    gt = np.zeros((n_frames, n_kpts, 2), dtype=np.float64)
+    t = np.arange(n_frames, dtype=np.float64)
+    omega = 2.0 * math.pi * 1.5 / fps
+
+    for idx in range(n_frames):
+        f_sign = 1.0 if idx < 60 else -1.0
+        gt[idx, k_idx["nostrils"]] = [320.0 + f_sign * 105.0, 145.0]
+        gt[idx, k_idx["poll"]] = [320.0 + f_sign * 85.0, 110.0]
+        gt[idx, k_idx["withers"]] = [320.0 + f_sign * 25.0, 130.0]
+        gt[idx, k_idx["hip"]] = [320.0 - f_sign * 95.0, 132.0]
+        for pfx, base_off, phase, mid_key, prox_key in (
+            ("lf", 25.0, 0.0, "knee", "shoulder"),
+            ("rf", 25.0, math.pi, "knee", "shoulder"),
+            ("lh", -95.0, math.pi, "hock", "stifle"),
+            ("rh", -95.0, 0.0, "hock", "stifle"),
+        ):
+            bx = 320.0 + f_sign * base_off
+            sx = f_sign * 38.0 * math.sin(omega * t[idx] + phase)
+            lift = max(0.0, math.cos(omega * t[idx] + phase)) * 20.0
+            gt[idx, k_idx[f"{pfx}_hoof"]] = [bx + sx, 300.0 - lift]
+            gt[idx, k_idx[f"{pfx}_{mid_key}"]] = [bx + 0.55 * sx, 240.0 - 0.5 * lift]
+            gt[idx, k_idx[f"{pfx}_{prox_key}"]] = [bx + 0.2 * sx, 180.0 - 0.2 * lift]
+
+    confs = np.ones((n_frames, n_kpts), dtype=np.float64) * 0.95
+    fixed = EquinePoseExtractor._stabilize_contralateral_limbs(gt, conf_matrix=confs)
+
+    # Diagonal correlation must stay > 0.9 in BOTH passes (0..59 facing right, 60..119 facing left)
+    for lo, hi in ((0, 60), (60, 120)):
+        dlf = fixed[lo:hi, k_idx["lf_hoof"], 0] - fixed[lo:hi, k_idx["rf_hoof"], 0]
+        drh = fixed[lo:hi, k_idx["rh_hoof"], 0] - fixed[lo:hi, k_idx["lh_hoof"], 0]
+        assert float(np.corrcoef(dlf, drh)[0, 1]) > 0.9
+
+    poses = [
+        {
+            "frame_index": idx,
+            "keypoints_px": {k: fixed[idx, k_idx[k]].tolist() for k in DLC_KEYPOINT_NAMES},
+            "keypoints_norm": {},
+            "confidence": {},
+        }
+        for idx in range(n_frames)
+    ]
+    kin = DLCKinematicsEngine().analyze(poses, fps=fps, facing_direction="right")
+    for limb in ("LF", "RF", "LH", "RH"):
+        assert len(kin["limb_phases"][limb]["stance_intervals"]) >= 4

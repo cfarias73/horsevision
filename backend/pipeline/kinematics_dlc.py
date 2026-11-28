@@ -19,6 +19,7 @@ import math
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
+from scipy.ndimage import median_filter, percentile_filter, uniform_filter1d
 
 WITHERS_REFERENCE_MM = 1620.0  # Canonical 1.62 m equine withers height for metric scaling
 
@@ -96,12 +97,28 @@ class DLCKinematicsEngine:
             raise ValueError("No hay poses disponibles para análisis cinemático.")
 
         dt = 1.0 / max(fps, 1.0)
-        facing_sign = 1.0 if facing_direction == "right" else -1.0
+        fallback_sign = 1.0 if facing_direction == "right" else -1.0
 
-        # 1. Extract vector arrays for trunk & hooves
+        # 1. Extract vector arrays for trunk, facing direction, & hooves
         withers_xy = np.array([p["keypoints_px"]["withers"] for p in per_frame_poses], dtype=np.float64)
         hip_xy = np.array([p["keypoints_px"]["hip"] for p in per_frame_poses], dtype=np.float64)
         body_cx = 0.5 * (withers_xy[:, 0] + hip_xy[:, 0])
+
+        if "nostrils" in per_frame_poses[0].get("keypoints_px", {}):
+            nostrils_xy = np.array([p["keypoints_px"]["nostrils"] for p in per_frame_poses], dtype=np.float64)
+            raw_f = np.where(nostrils_xy[:, 0] >= hip_xy[:, 0], 1.0, -1.0)
+            if n_frames >= 5:
+                facing_arr = np.where(median_filter(raw_f, size=5) >= 0.0, 1.0, -1.0)
+            else:
+                facing_arr = raw_f
+        else:
+            facing_arr = np.full(n_frames, fallback_sign, dtype=np.float64)
+
+        turn_flip = np.zeros(n_frames, dtype=bool)
+        if n_frames >= 2:
+            flips = np.abs(np.diff(facing_arr)) > 0.5
+            turn_flip[1:] |= flips
+            turn_flip[:-1] |= flips
 
         hoof_keys = {
             "LF": "lf_hoof",
@@ -175,22 +192,31 @@ class DLCKinematicsEngine:
         all_cadences: List[float] = []
 
         for limb, arr in hoof_arrays.items():
-            # Hoof horizontal position relative to horse center of mass (facing-normalized)
-            x_rel = (arr[:, 0] - body_cx) * facing_sign
+            # Hoof horizontal position relative to horse center of mass (per-frame facing-normalized)
+            x_rel = (arr[:, 0] - body_cx) * facing_arr
             y_px = arr[:, 1]
 
             vx_rel = np.gradient(x_rel, dt) if n_frames >= 2 else np.zeros(n_frames)
+            if np.any(turn_flip):
+                vx_rel[turn_flip] = 0.0
             vy_px = np.gradient(y_px, dt) if n_frames >= 2 else np.zeros(n_frames)
             speed_rel = np.hypot(vx_rel, vy_px)
             hoof_velocities[limb] = [round(float(v * mm_per_px / 1000.0), 3) for v in speed_rel]
 
-            # Dynamic ground baseline per limb to accommodate slight camera tilt
-            limb_ground_y = float(np.percentile(y_px, 90))
-            clearance_px = limb_ground_y - y_px
+            # Rolling ground envelope per limb to accommodate camera tilt and gentle terrain slope
+            if n_frames >= 15:
+                win = max(15, min(n_frames, int(round(fps * 1.5))))
+                smooth_win = max(5, win // 3)
+                local_ground_y = percentile_filter(y_px, percentile=88, size=win, mode="nearest")
+                local_ground_y = uniform_filter1d(local_ground_y.astype(np.float64), size=smooth_win, mode="nearest")
+            else:
+                local_ground_y = np.full(n_frames, float(np.percentile(y_px, 90)), dtype=np.float64)
+            clearance_px = local_ground_y - y_px
+            ground_band_px = max(10.0, 0.095 * withers_height_px)
 
             # Stance criteria from DLC_Horse:
-            # 1) Hoof within ground contact band (clearance <= ground_band_px)
-            # 2) Relative horizontal velocity <= 0 (retracting under trunk) or near-zero vertical speed
+            # 1) Hoof within rolling ground contact band (clearance <= ground_band_px)
+            # 2) Relative horizontal velocity <= 0 (retracting under trunk) or near-zero horizontal speed
             vx_tol = max(15.0, 0.08 * np.percentile(np.abs(vx_rel), 90)) if n_frames > 3 else 20.0
             raw_stance = (clearance_px <= ground_band_px) & (vx_rel <= vx_tol)
             stance_mask = _clean_binary_runs(raw_stance, min_run=3)
@@ -246,7 +272,7 @@ class DLCKinematicsEngine:
             prox_arr = prox_arrays[limb]
             limb_ang_deg = np.degrees(
                 np.arctan2(
-                    (arr[:, 0] - prox_arr[:, 0]) * facing_sign,
+                    (arr[:, 0] - prox_arr[:, 0]) * facing_arr,
                     np.maximum(10.0, arr[:, 1] - prox_arr[:, 1]),
                 )
             )
@@ -260,11 +286,21 @@ class DLCKinematicsEngine:
                 float(np.mean(swing_clearance_mm[swing_mask])) if np.any(swing_mask) else 0.0, 1
             )
 
-            # Limb-specific joint angle summaries
+            # Limb-specific joint angle summaries (percentile-guarded against isolated single-frame spikes)
             joint_key = f"{limb.lower()}_knee" if limb in ("LF", "RF") else f"{limb.lower()}_hock"
             fet_key = f"{limb.lower()}_fetlock"
             j_vals = np.array(angle_series[joint_key], dtype=np.float64)
             f_vals = np.array(angle_series[fet_key], dtype=np.float64)
+            if len(j_vals) >= 10:
+                j_min = float(np.percentile(j_vals, 3))
+                j_max = float(np.percentile(j_vals, 97))
+                f_min = float(np.percentile(f_vals, 3))
+                f_max = float(np.percentile(f_vals, 97))
+            else:
+                j_min = float(np.min(j_vals))
+                j_max = float(np.max(j_vals))
+                f_min = float(np.min(f_vals))
+                f_max = float(np.max(f_vals))
 
             limb_phases[limb] = {
                 "limb": limb,
@@ -276,12 +312,12 @@ class DLCKinematicsEngine:
                 "toe_offs": toe_offs,
                 "stance_intervals": [[int(a), int(b)] for a, b in stance_intervals],
                 "joint_name": "Rodilla (Carpo)" if limb in ("LF", "RF") else "Corvejón (Tarso)",
-                "min_angle_deg": round(float(np.min(j_vals)), 1),
-                "max_angle_deg": round(float(np.max(j_vals)), 1),
-                "rom_deg": round(float(np.max(j_vals) - np.min(j_vals)), 1),
+                "min_angle_deg": round(j_min, 1),
+                "max_angle_deg": round(j_max, 1),
+                "rom_deg": round(max(0.0, j_max - j_min), 1),
                 "mean_angle_deg": round(float(np.mean(j_vals)), 1),
-                "fetlock_min_deg": round(float(np.min(f_vals)), 1),
-                "fetlock_max_deg": round(float(np.max(f_vals)), 1),
+                "fetlock_min_deg": round(f_min, 1),
+                "fetlock_max_deg": round(f_max, 1),
                 "protraction_deg": protraction_deg,
                 "retraction_deg": retraction_deg,
                 "sweep_rom_deg": sweep_rom_deg,

@@ -19,11 +19,12 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import cv2
 import httpx
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Body
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -55,6 +56,9 @@ def _load_env_file(path: Path):
 
 _load_env_file(BASE_DIR / ".env")
 _load_env_file(BASE_DIR.parent / ".env")
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
 
 ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -325,21 +329,112 @@ def _read_video_frames(
     return frames, effective_fps, disp_w, disp_h
 
 
-def run_full_pipeline(
+def _extract_quality_and_poses(
     video_path: Path,
-    video_url: str,
-    video_name: str,
     language: str = "es",
-) -> Dict[str, Any]:
-    """Executes all 4 HorseVision biomechanical modules in sequence on a real video file."""
-    t_start = time.perf_counter()
+    max_frames: int = 300,
+    max_dim: int = 1280,
+) -> tuple[list, dict, list, dict, float, int, int, int]:
+    """
+    Streams video frames at high resolution (max_dim=1280) when ONNX pose
+    inference is active, cropping bounded <=384px horse ROIs per frame and
+    immediately discarding full frames to keep Railway RAM usage low (< 100 MB).
+    Falls back to standard buffered 640px processing for synthetic marker clips
+    or when ONNX weights are absent.
+    """
+    if pose_extractor.onnx_session is None:
+        frames_bgr, fps, width, height = _read_video_frames(video_path, max_frames=max_frames, max_dim=640)
+        total_frames = len(frames_bgr)
+        quality_records, quality_summary = quality_gate.process_frames(frames_bgr, fps=fps)
+        _raise_if_low_quality(quality_summary, total_frames, language)
+        per_frame_poses, pose_summary = pose_extractor.extract_poses(frames_bgr, quality_records)
+        return quality_records, quality_summary, per_frame_poses, pose_summary, fps, width, height, total_frames
 
-    frames_bgr, fps, width, height = _read_video_frames(video_path)
-    total_frames = len(frames_bgr)
-    duration_s = round(total_frames / max(fps, 1e-6), 3)
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise HTTPException(status_code=400, detail="No se pudo abrir el archivo de video.")
 
-    # 1. RHDA Quality Gate (YOLOv8 / Lateral 90° / Occlusion)
-    quality_records, quality_summary = quality_gate.process_frames(frames_bgr, fps=fps)
+    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if raw_fps <= 1.0 or raw_fps > 240.0:
+        raw_fps = 30.0
+    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+
+    frame_step = max(1, int(round(raw_fps / 30.0)))
+    effective_fps = raw_fps / frame_step
+
+    quality_records = []
+    prev_bbox = None
+    ema_bbox = None
+    proc_w, proc_h = 0, 0
+    frame_idx = 0
+    sampled_idx = 0
+    checked_synthetic = False
+
+    while sampled_idx < max_frames:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        if frame_idx % frame_step == 0:
+            fh, fw = frame.shape[:2]
+            if max(fh, fw) > max_dim:
+                scale = max_dim / float(max(fh, fw))
+                new_w = max(1, int(round(fw * scale)))
+                new_h = max(1, int(round(fh * scale)))
+                frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+            if sampled_idx == 0:
+                proc_h, proc_w = frame.shape[:2]
+
+            qrec, prev_bbox, ema_bbox = quality_gate.process_single_frame(
+                sampled_idx,
+                frame,
+                fps=effective_fps,
+                prev_bbox=prev_bbox,
+                ema_bbox=ema_bbox,
+                max_crop_dim=384,
+            )
+
+            if not checked_synthetic and qrec.passed:
+                checked_synthetic = True
+                if pose_extractor.is_reflective_marker_frame(frame, qrec):
+                    cap.release()
+                    frames_bgr, fps, width, height = _read_video_frames(video_path, max_frames=max_frames, max_dim=640)
+                    total_frames = len(frames_bgr)
+                    quality_records, quality_summary = quality_gate.process_frames(frames_bgr, fps=fps)
+                    _raise_if_low_quality(quality_summary, total_frames, language)
+                    per_frame_poses, pose_summary = pose_extractor.extract_poses(frames_bgr, quality_records)
+                    return quality_records, quality_summary, per_frame_poses, pose_summary, fps, width, height, total_frames
+
+            quality_records.append(qrec)
+            sampled_idx += 1
+
+        frame_idx += 1
+
+    cap.release()
+    if not quality_records:
+        raise HTTPException(status_code=400, detail="El video no contiene cuadros legibles.")
+
+    disp_w = orig_w or proc_w
+    disp_h = orig_h or proc_h
+    total_frames = len(quality_records)
+    quality_summary = quality_gate.summarize_records(quality_records)
+    _raise_if_low_quality(quality_summary, total_frames, language)
+
+    per_frame_poses, pose_summary = pose_extractor.extract_poses(
+        None,
+        quality_records,
+        frame_size=(proc_w, proc_h),
+    )
+    for qrec in quality_records:
+        qrec.crop_bgr = None
+        qrec.mask_crop = None
+
+    return quality_records, quality_summary, per_frame_poses, pose_summary, effective_fps, disp_w, disp_h, total_frames
+
+
+def _raise_if_low_quality(quality_summary: Dict[str, Any], total_frames: int, language: str) -> None:
     if quality_summary["valid_frames"] < 5:
         detail = (
             f"RHDA quality gate rejected most frames ({quality_summary['valid_frames']}/{total_frames} valid). "
@@ -350,13 +445,29 @@ def run_full_pipeline(
                 f"{total_frames} válidos). Asegúrate de grabar en vista lateral 90° sin obstrucciones."
             )
         )
-        raise HTTPException(
-            status_code=422,
-            detail=detail,
-        )
+        raise HTTPException(status_code=422, detail=detail)
 
-    # 2. SuperAnimal-Quadruped / DLC_Horse Pose Extraction + Savitzky-Golay AJC
-    per_frame_poses, pose_summary = pose_extractor.extract_poses(frames_bgr, quality_records)
+
+def run_full_pipeline(
+    video_path: Path,
+    video_url: str,
+    video_name: str,
+    language: str = "es",
+) -> Dict[str, Any]:
+    """Executes all 4 HorseVision biomechanical modules in sequence on a real video file."""
+    t_start = time.perf_counter()
+
+    (
+        quality_records,
+        quality_summary,
+        per_frame_poses,
+        pose_summary,
+        fps,
+        width,
+        height,
+        total_frames,
+    ) = _extract_quality_and_poses(video_path, language=language)
+    duration_s = round(total_frames / max(fps, 1e-6), 3)
 
     # 3. DLC_Horse Kinematics & Stance/Swing Gait Segmentation
     kinematics = kinematics_engine.analyze(
@@ -464,6 +575,75 @@ def serve_video(filename: str) -> FileResponse:
             media_type = "video/quicktime" if candidate.suffix.lower() == ".mov" else "video/mp4"
             return FileResponse(path=str(candidate), media_type=media_type, filename=safe_name)
     raise HTTPException(status_code=404, detail="Video no encontrado.")
+
+
+@app.delete("/api/account/uploads")
+async def delete_account_video_uploads(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """Deletes only uploaded videos referenced by the authenticated user's saved evaluations."""
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        raise HTTPException(status_code=503, detail="Supabase account verification is not configured.")
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    headers = {
+        "apikey": SUPABASE_ANON_KEY,
+        "Authorization": authorization,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            user_response = await client.get(f"{SUPABASE_URL}/auth/v1/user", headers=headers)
+            if user_response.status_code != 200:
+                raise HTTPException(status_code=401, detail="Invalid or expired session.")
+            user_id = user_response.json().get("id")
+            if not user_id:
+                raise HTTPException(status_code=401, detail="Unable to identify the signed-in user.")
+
+            evaluation_rows: List[Dict[str, Any]] = []
+            offset = 0
+            page_size = 500
+            while True:
+                response = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/horsevision_evaluations",
+                    headers={**headers, "Range": f"{offset}-{offset + page_size - 1}"},
+                    params={"select": "payload", "user_id": f"eq.{user_id}"},
+                )
+                if response.status_code != 200:
+                    logger.error("Could not list owned evaluations for account deletion: %s", response.status_code)
+                    raise HTTPException(status_code=502, detail="Could not verify the account's video records.")
+                page = response.json()
+                evaluation_rows.extend(page)
+                if len(page) < page_size:
+                    break
+                offset += page_size
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Account video cleanup verification failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not verify the account's video records.") from exc
+
+    owned_video_prefixes = set()
+    for row in evaluation_rows:
+        payload = row.get("payload") or {}
+        analysis = payload.get("analysis_data") or {}
+        for url in (payload.get("video_url"), analysis.get("video_url")):
+            if not isinstance(url, str):
+                continue
+            name = Path(urlparse(url).path).name
+            match = re.fullmatch(r"(horse_[0-9a-f]{10})(?:_h264)?\.(?:mp4|mov|m4v|avi)", name, re.I)
+            if match:
+                owned_video_prefixes.add(match.group(1))
+
+    deleted = 0
+    if owned_video_prefixes:
+        for candidate in UPLOADS_DIR.iterdir():
+            if not candidate.is_file():
+                continue
+            match = re.match(r"^(horse_[0-9a-f]{10})(?:_h264)?\.(?:mp4|mov|m4v|avi)$", candidate.name, re.I)
+            if match and match.group(1) in owned_video_prefixes:
+                candidate.unlink(missing_ok=True)
+                deleted += 1
+
+    return {"deleted_videos": deleted}
 
 
 @app.post("/api/analyze")

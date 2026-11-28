@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy.signal import detrend
+from scipy.signal import butter, detrend, filtfilt
 
 
 def _classify_asymmetry(asym_pct: float) -> Tuple[str, str, str]:
@@ -31,24 +31,53 @@ def _classify_asymmetry(asym_pct: float) -> Tuple[str, str, str]:
     return ("optimal", "#10B981", "Simétrico / Óptimo")
 
 
+def _filter_vertical_signal(signal_mm: np.ndarray, fps: float) -> np.ndarray:
+    """
+    Removes slow handheld camera drift (< 0.65 Hz) while strictly preserving
+    both stride-frequency lameness (f1 ~ 1.2-1.8 Hz) and trot bounce (2*f1).
+    """
+    sig = detrend(signal_mm, type="linear")
+    n = len(sig)
+    if n < 24 or fps < 10.0:
+        return sig
+    nyq = 0.5 * fps
+    hp = 0.65 / nyq
+    if hp <= 0.0 or hp >= 0.85:
+        return sig
+    try:
+        if nyq > 9.0:
+            lp = min(8.0 / nyq, 0.92)
+            b, a = butter(2, [hp, lp], btype="bandpass")
+        else:
+            b, a = butter(2, hp, btype="highpass")
+        return filtfilt(b, a, sig)
+    except Exception:
+        return sig
+
+
 def _cycle_vertical_stats(
     signal_mm: np.ndarray,
     intervals: List[List[int]],
     pad_frames: int = 2,
+    fps: float = 30.0,
 ) -> Dict[str, float]:
     """
-    Computes mean minimum (drop), maximum (hike), and vertical excursion range
-    across stance intervals of a limb.
+    Computes robust minimum (drop), maximum (hike), and vertical excursion range
+    across physiologically plausible stance intervals of a limb.
     """
     n = len(signal_mm)
     if n == 0 or not intervals:
         return {"mean_min_mm": 0.0, "mean_max_mm": 0.0, "mean_range_mm": 0.0, "count": 0}
 
+    max_len = max(6, int(round(fps * 1.1)))
+    plausible = [iv for iv in intervals if 2 <= (iv[1] - iv[0] + 1) <= max_len]
+    use_intervals = plausible if plausible else intervals
+
     mins: List[float] = []
     maxs: List[float] = []
     ranges: List[float] = []
 
-    for start, end in intervals:
+    for start, end in use_intervals:
         s = max(0, start - pad_frames)
         e = min(n, end + pad_frames + 1)
         seg = signal_mm[s:e]
@@ -63,10 +92,11 @@ def _cycle_vertical_stats(
     if not mins:
         return {"mean_min_mm": 0.0, "mean_max_mm": 0.0, "mean_range_mm": 0.0, "count": 0}
 
+    agg = np.median if len(mins) >= 3 else np.mean
     return {
-        "mean_min_mm": float(np.mean(mins)),
-        "mean_max_mm": float(np.mean(maxs)),
-        "mean_range_mm": float(np.mean(ranges)),
+        "mean_min_mm": float(agg(mins)),
+        "mean_max_mm": float(agg(maxs)),
+        "mean_range_mm": float(agg(ranges)),
         "count": len(mins),
     }
 
@@ -91,23 +121,23 @@ class EquineSymmetryEngine:
         mm_per_px = float(kinematics["mm_per_px"])
         limb_phases = kinematics["limb_phases"]
 
-        # Extract vertical trajectories (pixels -> upward-positive millimeters, linearly detrended)
+        # Extract vertical trajectories (pixels -> upward-positive millimeters, bandpass/highpass filtered)
         poll_y_px = np.array([p["keypoints_px"]["poll"][1] for p in per_frame_poses], dtype=np.float64)
         withers_y_px = np.array([p["keypoints_px"]["withers"][1] for p in per_frame_poses], dtype=np.float64)
         hip_y_px = np.array([p["keypoints_px"]["hip"][1] for p in per_frame_poses], dtype=np.float64)
 
-        poll_mm = detrend((np.median(poll_y_px) - poll_y_px) * mm_per_px, type="linear")
-        withers_mm = detrend((np.median(withers_y_px) - withers_y_px) * mm_per_px, type="linear")
-        croup_mm = detrend((np.median(hip_y_px) - hip_y_px) * mm_per_px, type="linear")
+        poll_mm = _filter_vertical_signal((np.median(poll_y_px) - poll_y_px) * mm_per_px, fps)
+        withers_mm = _filter_vertical_signal((np.median(withers_y_px) - withers_y_px) * mm_per_px, fps)
+        croup_mm = _filter_vertical_signal((np.median(hip_y_px) - hip_y_px) * mm_per_px, fps)
 
         # --- 1. FORELIMBS (LF vs RF): Head Nod & Withers Drop ---
         lf_iv = limb_phases["LF"]["stance_intervals"]
         rf_iv = limb_phases["RF"]["stance_intervals"]
 
-        poll_lf = _cycle_vertical_stats(poll_mm, lf_iv)
-        poll_rf = _cycle_vertical_stats(poll_mm, rf_iv)
-        withers_lf = _cycle_vertical_stats(withers_mm, lf_iv)
-        withers_rf = _cycle_vertical_stats(withers_mm, rf_iv)
+        poll_lf = _cycle_vertical_stats(poll_mm, lf_iv, fps=fps)
+        poll_rf = _cycle_vertical_stats(poll_mm, rf_iv, fps=fps)
+        withers_lf = _cycle_vertical_stats(withers_mm, lf_iv, fps=fps)
+        withers_rf = _cycle_vertical_stats(withers_mm, rf_iv, fps=fps)
 
         poll_min_diff_mm = abs(poll_lf["mean_min_mm"] - poll_rf["mean_min_mm"])
         poll_max_diff_mm = abs(poll_lf["mean_max_mm"] - poll_rf["mean_max_mm"])
@@ -150,8 +180,8 @@ class EquineSymmetryEngine:
         lh_iv = limb_phases["LH"]["stance_intervals"]
         rh_iv = limb_phases["RH"]["stance_intervals"]
 
-        croup_lh = _cycle_vertical_stats(croup_mm, lh_iv)
-        croup_rh = _cycle_vertical_stats(croup_mm, rh_iv)
+        croup_lh = _cycle_vertical_stats(croup_mm, lh_iv, fps=fps)
+        croup_rh = _cycle_vertical_stats(croup_mm, rh_iv, fps=fps)
 
         pelvic_drop_diff_mm = abs(croup_lh["mean_min_mm"] - croup_rh["mean_min_mm"])
         pelvic_hike_diff_mm = abs(croup_lh["mean_max_mm"] - croup_rh["mean_max_mm"])

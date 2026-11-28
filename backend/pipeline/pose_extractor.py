@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from scipy.interpolate import PchipInterpolator
+from scipy.ndimage import median_filter
 from scipy.optimize import linear_sum_assignment
 from scipy.signal import savgol_filter
 
@@ -120,6 +122,21 @@ class EquinePoseExtractor:
         self.engine_name = "SuperAnimal-Quadruped / DLC_Horse Video-Adaptation + Optical Flow"
         logger.info("Initialized Pose Engine: %s", self.engine_name)
 
+    @staticmethod
+    def _decode_simcc_1d(logits: np.ndarray) -> Tuple[float, float]:
+        """Decodes 1D SimCC logits with sub-pixel centroid around the argmax peak."""
+        pk = int(np.argmax(logits))
+        conf = float(logits[pk])
+        lo = max(0, pk - 2)
+        hi = min(int(logits.shape[0]), pk + 3)
+        w = np.maximum(logits[lo:hi].astype(np.float64), 0.0)
+        w_sum = float(np.sum(w))
+        if w_sum > 1e-6:
+            bin_pos = float(np.sum(np.arange(lo, hi, dtype=np.float64) * w) / w_sum)
+        else:
+            bin_pos = float(pk)
+        return bin_pos / 2.0, conf
+
     def _infer_ap10k_onnx(
         self,
         crop_bgr: np.ndarray,
@@ -127,15 +144,29 @@ class EquinePoseExtractor:
         cy1: int,
         w_frame: int,
         h_frame: int,
+        box_w: Optional[int] = None,
+        box_h: Optional[int] = None,
     ) -> Tuple[Dict[str, Tuple[float, float]], Dict[str, float], int]:
         """
-        Runs RTMPose AP-10K SimCC neural network on the horse ROI crop with
-        bilateral Dual-Peak SimCC NMS and maps 17 AP-10K landmarks onto the
-        20-joint DLC_Horse topology (preserving non-collinear hindlimb geometry).
+        Runs RTMPose AP-10K SimCC neural network on an aspect-ratio-preserving
+        256x256 letterbox crop with sub-pixel SimCC decoding (no destructive
+        NMS X/Y decoupling) and maps 17 AP-10K landmarks onto DLC_Horse.
         """
         ch, cw = crop_bgr.shape[:2]
-        img_resized = cv2.resize(crop_bgr, (256, 256))
-        img_rgb = cv2.cvtColor(img_resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        target_w = float(box_w if box_w is not None else cw)
+        target_h = float(box_h if box_h is not None else ch)
+
+        scale = min(256.0 / max(float(cw), 1.0), 256.0 / max(float(ch), 1.0))
+        nw = max(1, int(round(cw * scale)))
+        nh = max(1, int(round(ch * scale)))
+        pad_x = (256 - nw) // 2
+        pad_y = (256 - nh) // 2
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+
+        canvas = np.full((256, 256, 3), 114, dtype=np.uint8)
+        canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = cv2.resize(crop_bgr, (nw, nh), interpolation=interp)
+
+        img_rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         inp = ((img_rgb - mean) / std).transpose(2, 0, 1)[None, ...]
@@ -143,22 +174,6 @@ class EquinePoseExtractor:
         inp_name = self.onnx_session.get_inputs()[0].name
         outs = self.onnx_session.run(None, {inp_name: inp})
         simcc_x, simcc_y = outs[0][0], outs[1][0]
-
-        bins_x = np.argmax(simcc_x, axis=-1)
-        bins_y = np.argmax(simcc_y, axis=-1)
-        confs_raw = np.max(simcc_x, axis=-1).astype(np.float64)
-
-        # Dual-Peak SimCC NMS to separate collapsed contralateral limb predictions
-        for idx_l, idx_r in ((5, 8), (6, 9), (7, 10), (11, 14), (12, 15), (13, 16)):
-            if abs(int(bins_x[idx_l]) - int(bins_x[idx_r])) < 7:
-                keep_i, alt_i = (idx_l, idx_r) if confs_raw[idx_l] >= confs_raw[idx_r] else (idx_r, idx_l)
-                pk_x = int(bins_x[keep_i])
-                sx_alt = simcc_x[alt_i].copy()
-                sx_alt[max(0, pk_x - 16) : min(sx_alt.shape[0], pk_x + 17)] = -1e9
-                alt_bin_x = int(np.argmax(sx_alt))
-                if float(sx_alt[alt_bin_x]) > 0.22:
-                    bins_x[alt_i] = alt_bin_x
-                    confs_raw[alt_i] = float(sx_alt[alt_bin_x])
 
         ap10k_names = [
             "l_eye", "r_eye", "nose", "neck", "tail_root",
@@ -169,11 +184,13 @@ class EquinePoseExtractor:
         ]
         raw_pts: Dict[str, Tuple[float, float, float]] = {}
         for i, name in enumerate(ap10k_names):
-            kx = float(bins_x[i] / 2.0)
-            ky = float(bins_y[i] / 2.0)
-            conf = float(min(1.0, max(0.2, float(confs_raw[i]))))
-            fx = float(np.clip(cx1 + (kx / 256.0) * cw, 0.0, w_frame - 1.0))
-            fy = float(np.clip(cy1 + (ky / 256.0) * ch, 0.0, h_frame - 1.0))
+            kx, cx_conf = self._decode_simcc_1d(simcc_x[i])
+            ky, cy_conf = self._decode_simcc_1d(simcc_y[i])
+            conf = float(np.clip(min(cx_conf, cy_conf), 0.05, 1.0))
+            rx = float(np.clip((kx - pad_x) / max(float(nw), 1.0), 0.0, 1.0))
+            ry = float(np.clip((ky - pad_y) / max(float(nh), 1.0), 0.0, 1.0))
+            fx = float(np.clip(cx1 + rx * target_w, 0.0, w_frame - 1.0))
+            fy = float(np.clip(cy1 + ry * target_h, 0.0, h_frame - 1.0))
             raw_pts[name] = (fx, fy, conf)
 
         facing = 1 if raw_pts["nose"][0] >= raw_pts["tail_root"][0] else -1
@@ -239,11 +256,19 @@ class EquinePoseExtractor:
         return dlc, confs, facing
 
     @staticmethod
-    def _stabilize_contralateral_limbs(raw_coords: np.ndarray) -> np.ndarray:
+    def _stabilize_contralateral_limbs(
+        raw_coords: np.ndarray,
+        conf_matrix: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
         """
-        Resolves frame-to-frame contralateral L/R identity swaps and SimCC peak
-        collapses using damped velocity tracking on hooves and joint-to-hoof
-        consistency on proximal joints, before Savitzky-Golay smoothing.
+        Resolves frame-to-frame contralateral L/R identity swaps and occlusion
+        collapses using:
+          1. Horse-relative normalized coordinates (immune to camera pan & zoom).
+          2. Second-order global 4-state Viterbi solver over full limb chains
+             (hoof + hock/knee + stifle/shoulder together, zero X-cross flips).
+          3. PCHIP spline interpolation across short contralateral occlusion collapses.
+          4. Global diagonal trot-phase polarity check (LF<->RH, RF<->LH).
+          5. Per-joint isolated outlier spike guard before Savitzky-Golay smoothing.
         """
         coords = raw_coords.copy()
         n_frames = coords.shape[0]
@@ -251,79 +276,209 @@ class EquinePoseExtractor:
             return coords
 
         k_idx = {k: i for i, k in enumerate(DLC_KEYPOINT_NAMES)}
+        confs = conf_matrix if conf_matrix is not None else np.ones((n_frames, len(DLC_KEYPOINT_NAMES)), dtype=np.float64)
 
-        def track_hoof_pair(l_key: str, r_key: str) -> None:
+        # 1. Horse-relative normalized coordinate frame
+        withers_xy = coords[:, k_idx["withers"], :]
+        hip_xy = coords[:, k_idx["hip"], :]
+        med_win = min(5, n_frames) if min(5, n_frames) % 2 == 1 else max(1, min(5, n_frames) - 1)
+        body_cx = median_filter(0.5 * (withers_xy[:, 0] + hip_xy[:, 0]), size=med_win)
+        body_cy = median_filter(0.5 * (withers_xy[:, 1] + hip_xy[:, 1]), size=med_win)
+
+        hoof_ys = np.concatenate([coords[:, k_idx[k], 1] for k in ("lf_hoof", "rf_hoof", "lh_hoof", "rh_hoof")])
+        h_scale = max(float(np.percentile(hoof_ys, 90) - np.median(withers_xy[:, 1])), 30.0)
+        nos_x = coords[:, k_idx["nostrils"], 0]
+        raw_facing = np.where(nos_x >= hip_xy[:, 0], 1.0, -1.0)
+        facing_arr = np.where(median_filter(raw_facing, size=med_win) >= 0.0, 1.0, -1.0)
+        turn_frames = np.abs(nos_x - hip_xy[:, 0]) < (0.22 * h_scale)
+        if n_frames > 1:
+            flips = np.abs(np.diff(facing_arr)) > 0.5
+            turn_frames[1:] |= flips
+            turn_frames[:-1] |= flips
+
+        def to_rel(xy_seq: np.ndarray) -> np.ndarray:
+            rel = np.empty_like(xy_seq, dtype=np.float64)
+            rel[:, 0] = ((xy_seq[:, 0] - body_cx) * facing_arr) / h_scale
+            rel[:, 1] = (xy_seq[:, 1] - body_cy) / h_scale
+            return rel
+
+        def viterbi_solve_pair(joint_specs: List[Tuple[str, str, float]]) -> np.ndarray:
+            n_j = len(joint_specs)
+            rel_L = np.stack([to_rel(coords[:, k_idx[lk], :]) for lk, _, _ in joint_specs], axis=1)  # (T, J, 2)
+            rel_R = np.stack([to_rel(coords[:, k_idx[rk], :]) for _, rk, _ in joint_specs], axis=1)  # (T, J, 2)
+            weights = np.array([w for _, _, w in joint_specs], dtype=np.float64)
+
+            hoof_li = k_idx[joint_specs[0][0]]
+            hoof_ri = k_idx[joint_specs[0][1]]
+            sep = np.linalg.norm(rel_L[:, 0, :] - rel_R[:, 0, :], axis=1)
+            is_close = sep < 0.075
+
+            def pos(t: int, state: int) -> Tuple[np.ndarray, np.ndarray]:
+                if state == 0:
+                    return rel_L[t], rel_R[t]
+                return rel_R[t], rel_L[t]
+
+            def emit_cost(t: int, state: int) -> float:
+                if is_close[t] or state == 0:
+                    return 0.0
+                c_l = float(confs[t, hoof_li])
+                c_r = float(confs[t, hoof_ri])
+                return 0.022 * min(c_l, c_r)
+
+            dp0 = np.array([0.0, 0.02], dtype=np.float64)
+            dp = np.full((n_frames, 4), 1e12, dtype=np.float64)
+            back = np.zeros((n_frames, 4), dtype=np.int32)
+
+            for s0 in (0, 1):
+                pL0, pR0 = pos(0, s0)
+                for s1 in (0, 1):
+                    pL1, pR1 = pos(1, s1)
+                    step = 0.0
+                    if not (turn_frames[0] or turn_frames[1]):
+                        for j in range(n_j):
+                            step += weights[j] * (
+                                float(np.linalg.norm(pL1[j] - pL0[j])) + float(np.linalg.norm(pR1[j] - pR0[j]))
+                            )
+                    dp[1, s0 * 2 + s1] = dp0[s0] + step + emit_cost(1, s1)
+
+            for t in range(2, n_frames):
+                em = (emit_cost(t, 0), emit_cost(t, 1))
+                is_turn_step = bool(turn_frames[t] or turn_frames[t - 1])
+                for s_prev in (0, 1):
+                    pL1, pR1 = pos(t - 1, s_prev)
+                    for s_curr in (0, 1):
+                        pL2, pR2 = pos(t, s_curr)
+                        c_idx = s_prev * 2 + s_curr
+                        best_val = 1e12
+                        best_pp = 0
+                        for s_pp in (0, 1):
+                            pL0, pR0 = pos(t - 2, s_pp)
+                            trans = 0.0
+                            if not is_turn_step:
+                                for j in range(n_j):
+                                    pred_l = pL1[j] + 0.72 * (pL1[j] - pL0[j])
+                                    pred_r = pR1[j] + 0.72 * (pR1[j] - pR0[j])
+                                    vel_err = float(np.linalg.norm(pL2[j] - pred_l)) + float(np.linalg.norm(pR2[j] - pred_r))
+                                    step_err = float(np.linalg.norm(pL2[j] - pL1[j])) + float(np.linalg.norm(pR2[j] - pR1[j]))
+                                    trans += weights[j] * (0.68 * vel_err + 0.32 * step_err)
+                            cand = dp[t - 1, s_pp * 2 + s_prev] + trans + em[s_curr]
+                            if cand < best_val:
+                                best_val = cand
+                                best_pp = s_pp
+                        dp[t, c_idx] = best_val
+                        back[t, c_idx] = best_pp
+
+            states = np.zeros(n_frames, dtype=np.int32)
+            best_end = int(np.argmin(dp[n_frames - 1]))
+            s_prev_end, s_curr_end = divmod(best_end, 2)
+            states[n_frames - 1] = s_curr_end
+            states[n_frames - 2] = s_prev_end
+            for t in range(n_frames - 3, -1, -1):
+                states[t] = back[t + 2, states[t + 1] * 2 + states[t + 2]]
+            return states
+
+        def apply_pair_swaps(joint_specs: List[Tuple[str, str, float]], swap_mask: np.ndarray) -> None:
+            for t in np.where(swap_mask)[0]:
+                for lk, rk, _ in joint_specs:
+                    li, ri = k_idx[lk], k_idx[rk]
+                    tmp = coords[t, li].copy()
+                    coords[t, li] = coords[t, ri]
+                    coords[t, ri] = tmp
+                    if conf_matrix is not None:
+                        confs[t, li], confs[t, ri] = confs[t, ri], confs[t, li]
+
+        fore_specs = [
+            ("lf_hoof", "rf_hoof", 0.50),
+            ("lf_knee", "rf_knee", 0.35),
+            ("lf_shoulder", "rf_shoulder", 0.15),
+        ]
+        hind_specs = [
+            ("lh_hoof", "rh_hoof", 0.50),
+            ("lh_hock", "rh_hock", 0.35),
+            ("lh_stifle", "rh_stifle", 0.15),
+        ]
+
+        fore_states = viterbi_solve_pair(fore_specs)
+        hind_states = viterbi_solve_pair(hind_specs)
+        apply_pair_swaps(fore_specs, fore_states == 1)
+        apply_pair_swaps(hind_specs, hind_states == 1)
+
+        # 3. Segment-wise diagonal trot phase polarity verification (handles back-and-forth passes)
+        if n_frames >= 30:
+            seg_start = 0
+            while seg_start < n_frames:
+                if turn_frames[seg_start]:
+                    seg_start += 1
+                    continue
+                seg_dir = facing_arr[seg_start]
+                seg_end = seg_start
+                while seg_end < n_frames and not turn_frames[seg_end] and facing_arr[seg_end] == seg_dir:
+                    seg_end += 1
+                if (seg_end - seg_start) >= 30:
+                    x_rel_hooves = {}
+                    for k in ("lf_hoof", "rf_hoof", "lh_hoof", "rh_hoof"):
+                        xr = to_rel(coords[:, k_idx[k], :])[seg_start:seg_end, 0]
+                        x_rel_hooves[k] = xr - np.median(xr)
+                    if all(np.std(v) > 0.04 for v in x_rel_hooves.values()):
+                        corr_diag = float(
+                            np.corrcoef(x_rel_hooves["lf_hoof"], x_rel_hooves["rh_hoof"])[0, 1]
+                            + np.corrcoef(x_rel_hooves["rf_hoof"], x_rel_hooves["lh_hoof"])[0, 1]
+                        )
+                        corr_ipsi = float(
+                            np.corrcoef(x_rel_hooves["lf_hoof"], x_rel_hooves["lh_hoof"])[0, 1]
+                            + np.corrcoef(x_rel_hooves["rf_hoof"], x_rel_hooves["rh_hoof"])[0, 1]
+                        )
+                        if corr_ipsi > 0.65 and corr_diag < -0.25:
+                            seg_mask = np.zeros(n_frames, dtype=bool)
+                            seg_mask[seg_start:seg_end] = True
+                            if float(np.mean(hind_states[seg_start:seg_end] == 1)) >= float(np.mean(fore_states[seg_start:seg_end] == 1)):
+                                apply_pair_swaps(hind_specs, seg_mask)
+                            else:
+                                apply_pair_swaps(fore_specs, seg_mask)
+                seg_start = seg_end
+
+        # 4. PCHIP interpolation across short contralateral occlusion collapses
+        def interpolate_masked_runs(ki: int, mask: np.ndarray, max_run: int) -> None:
+            clean_mask = np.zeros(n_frames, dtype=bool)
+            i = 0
+            while i < n_frames:
+                if mask[i]:
+                    j = i
+                    while j < n_frames and mask[j]:
+                        j += 1
+                    if (j - i) <= max_run and i > 0 and j < n_frames:
+                        clean_mask[i:j] = True
+                    i = j
+                else:
+                    i += 1
+            valid_idx = np.where(~clean_mask)[0]
+            bad_idx = np.where(clean_mask)[0]
+            if bad_idx.size > 0 and valid_idx.size >= 4:
+                for dim in range(2):
+                    interp_fn = PchipInterpolator(valid_idx, coords[valid_idx, ki, dim])
+                    coords[bad_idx, ki, dim] = interp_fn(bad_idx)
+
+        for l_key, r_key in (("lf_hoof", "rf_hoof"), ("lh_hoof", "rh_hoof"), ("lf_knee", "rf_knee"), ("lh_hock", "rh_hock")):
             li, ri = k_idx[l_key], k_idx[r_key]
-            vl = np.zeros(2, dtype=np.float64)
-            vr = np.zeros(2, dtype=np.float64)
-            for t in range(1, n_frames):
-                prev_l, prev_r = coords[t - 1, li], coords[t - 1, ri]
-                pred_l, pred_r = prev_l + vl, prev_r + vr
-                obs_l, obs_r = coords[t, li].copy(), coords[t, ri].copy()
+            sep = np.linalg.norm(to_rel(coords[:, li, :]) - to_rel(coords[:, ri, :]), axis=1)
+            occ_l = (facing_arr > 0) & (sep < 0.055) & (confs[:, li] <= confs[:, ri] + 0.05) & (~turn_frames)
+            occ_r = (facing_arr < 0) & (sep < 0.055) & (confs[:, ri] <= confs[:, li] + 0.05) & (~turn_frames)
+            interpolate_masked_runs(li, occ_l, max_run=8)
+            interpolate_masked_runs(ri, occ_r, max_run=8)
 
-                if np.linalg.norm(obs_l - obs_r) < 10.0 and np.linalg.norm(prev_l - prev_r) > 22.0:
-                    if np.linalg.norm(obs_l - pred_l) <= np.linalg.norm(obs_l - pred_r):
-                        obs_r = pred_r.copy()
-                    else:
-                        obs_l = pred_l.copy()
+        # 5. Per-joint isolated outlier spike guard (before Savitzky-Golay)
+        spike_win = min(5, n_frames) if min(5, n_frames) % 2 == 1 else max(1, min(5, n_frames) - 1)
+        if n_frames >= 7:
+            for k in DLC_KEYPOINT_NAMES:
+                if k.endswith("_fetlock"):
+                    continue
+                ki = k_idx[k]
+                mx = median_filter(coords[:, ki, 0], size=spike_win)
+                my = median_filter(coords[:, ki, 1], size=spike_win)
+                outliers = np.hypot(coords[:, ki, 0] - mx, coords[:, ki, 1] - my) > (0.18 * h_scale)
+                interpolate_masked_runs(ki, outliers, max_run=3)
 
-                c_keep = np.linalg.norm(obs_l - pred_l) + np.linalg.norm(obs_r - pred_r)
-                c_swap = np.linalg.norm(obs_r - pred_l) + np.linalg.norm(obs_l - pred_r)
-                if c_swap < c_keep:
-                    obs_l, obs_r = obs_r, obs_l
-
-                coords[t, li] = obs_l
-                coords[t, ri] = obs_r
-                vl = 0.65 * vl + 0.35 * np.clip(obs_l - prev_l, -25.0, 25.0)
-                vr = 0.65 * vr + 0.35 * np.clip(obs_r - prev_r, -25.0, 25.0)
-
-        def align_joint_pair_to_child(l_key: str, r_key: str, l_child_key: str, r_child_key: str) -> None:
-            li, ri = k_idx[l_key], k_idx[r_key]
-            lci, rci = k_idx[l_child_key], k_idx[r_child_key]
-            for t in range(n_frames):
-                obs_l, obs_r = coords[t, li].copy(), coords[t, ri].copy()
-                cl, cr = coords[t, lci], coords[t, rci]
-
-                # Reconstruct collapsed proximal joint when its child limbs remain separated
-                if np.linalg.norm(obs_l - obs_r) < 10.0 and abs(cl[0] - cr[0]) > 18.0:
-                    dx_l = (coords[t - 1, li, 0] - coords[t - 1, lci, 0]) if t > 0 else 0.0
-                    dx_r = (coords[t - 1, ri, 0] - coords[t - 1, rci, 0]) if t > 0 else 0.0
-                    if abs(obs_l[0] - cl[0]) <= abs(obs_l[0] - cr[0]):
-                        obs_r = np.array([cr[0] + dx_r, obs_l[1]], dtype=np.float64)
-                    else:
-                        obs_l = np.array([cl[0] + dx_l, obs_r[1]], dtype=np.float64)
-
-                child_dx = cl[0] - cr[0]
-                obs_dx = obs_l[0] - obs_r[0]
-                if abs(child_dx) > 3.0 and abs(obs_dx) > 2.0:
-                    # Enforce same-sign horizontal ordering to prevent X-crossings
-                    if obs_dx * child_dx < 0.0:
-                        obs_l, obs_r = obs_r, obs_l
-                elif t > 0:
-                    pl, pr = coords[t - 1, li], coords[t - 1, ri]
-                    c_keep = np.linalg.norm(obs_l - pl) + np.linalg.norm(obs_r - pr)
-                    c_swap = np.linalg.norm(obs_r - pl) + np.linalg.norm(obs_l - pr)
-                    if c_swap < c_keep:
-                        obs_l, obs_r = obs_r, obs_l
-
-                coords[t, li] = obs_l
-                coords[t, ri] = obs_r
-
-        # 1. Stabilize distal hooves first
-        track_hoof_pair("lf_hoof", "rf_hoof")
-        track_hoof_pair("lh_hoof", "rh_hoof")
-
-        # 2. Hierarchically align proximal joints from distal to proximal without X-crossings
-        for l_j, r_j, l_c, r_c in (
-            ("lf_knee", "rf_knee", "lf_hoof", "rf_hoof"),
-            ("lf_shoulder", "rf_shoulder", "lf_knee", "rf_knee"),
-            ("lh_hock", "rh_hock", "lh_hoof", "rh_hoof"),
-            ("lh_stifle", "rh_stifle", "lh_hock", "rh_hock"),
-        ):
-            align_joint_pair_to_child(l_j, r_j, l_c, r_c)
-
-        # 3. Recompute derived fetlocks with anatomical caudal pastern angle
-        facing_sign = 1.0 if np.median(coords[:, k_idx["nostrils"], 0] - coords[:, k_idx["hip"], 0]) >= 0.0 else -1.0
+        # 6. Recompute derived fetlocks with anatomical caudal pastern angle
         for pfx, mid_key, w_mid in (
             ("lf", "knee", 0.35),
             ("rf", "knee", 0.35),
@@ -335,7 +490,7 @@ class EquinePoseExtractor:
             hi = k_idx[f"{pfx}_hoof"]
             base = w_mid * coords[:, mi, :] + (1.0 - w_mid) * coords[:, hi, :]
             limb_len = np.hypot(coords[:, hi, 0] - coords[:, mi, 0], coords[:, hi, 1] - coords[:, mi, 1])
-            coords[:, fi, 0] = base[:, 0] - facing_sign * 0.08 * limb_len
+            coords[:, fi, 0] = base[:, 0] - facing_arr * 0.08 * limb_len
             coords[:, fi, 1] = base[:, 1] + 0.03 * limb_len
 
         return coords
@@ -803,22 +958,38 @@ class EquinePoseExtractor:
         reduction = max(0.0, 100.0 * (1.0 - smooth_j / max(raw_j, 1e-6))) if raw_j > 0 else 0.0
         return smoothed, round(reduction, 1)
 
+    def is_reflective_marker_frame(self, frame_bgr: np.ndarray, qrec: FrameQualityRecord) -> bool:
+        """Detects clean synthetic/optical-marker lab captures vs real-world equestrian videos."""
+        if not qrec.passed or qrec.crop_bgr is None:
+            return False
+        init_mask = self._segment_horse_in_crop(qrec.crop_bgr)
+        init_blobs = self._detect_joint_salience_blobs(qrec.crop_bgr, init_mask)
+        return len(init_blobs) >= 18 and float(frame_bgr.std()) < 50.0
+
     def extract_poses(
         self,
-        frames_bgr: List[np.ndarray],
+        frames_bgr: Optional[List[np.ndarray]],
         quality_records: List[FrameQualityRecord],
+        frame_size: Optional[Tuple[int, int]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Runs pose extraction + video adaptation + Savitzky-Golay AJC smoothing
-        across the sequence of frames.
+        across the sequence of frames (or pre-cropped FrameQualityRecords when
+        frames_bgr is None and frame_size=(w, h) is provided).
         Returns (per_frame_poses, pose_summary).
         """
-        n_frames = len(frames_bgr)
+        n_frames = len(quality_records) if frames_bgr is None else len(frames_bgr)
         n_kpts = len(DLC_KEYPOINT_NAMES)
         if n_frames == 0:
             raise ValueError("El video no contiene cuadros para analizar.")
 
-        h_frame, w_frame = frames_bgr[0].shape[:2]
+        if frames_bgr is not None:
+            h_frame, w_frame = frames_bgr[0].shape[:2]
+        elif frame_size is not None:
+            w_frame, h_frame = int(frame_size[0]), int(frame_size[1])
+        else:
+            raise ValueError("Se requiere frames_bgr o frame_size para extraer poses.")
+
         raw_coords = np.full((n_frames, n_kpts, 2), np.nan, dtype=np.float64)
         conf_matrix = np.zeros((n_frames, n_kpts), dtype=np.float64)
 
@@ -827,32 +998,32 @@ class EquinePoseExtractor:
         prev_vel_full: Dict[str, Tuple[float, float]] = {k: (0.0, 0.0) for k in DLC_KEYPOINT_NAMES}
         locked_facing: Optional[int] = None
         facing_votes: List[int] = []
-        use_reflective_markers: Optional[bool] = False if self.onnx_session is None else None
+        use_reflective_markers: Optional[bool] = (
+            False if (self.onnx_session is None or frames_bgr is None) else None
+        )
         used_onnx = False
 
-        for idx, (frame, qrec) in enumerate(zip(frames_bgr, quality_records)):
-            curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        for idx, qrec in enumerate(quality_records):
+            frame = frames_bgr[idx] if frames_bgr is not None else None
+            curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame is not None else None
             if not qrec.passed or qrec.crop_bgr is None or qrec.crop_bbox is None:
                 # Skip pose extraction on rejected frames ("Garbage In, Garbage Out")
                 prev_gray = curr_gray
                 continue
 
             crop = qrec.crop_bgr
-            cx1, cy1, _, _ = qrec.crop_bbox
+            cx1, cy1, cx2, cy2 = qrec.crop_bbox
             ch, cw = crop.shape[:2]
 
             # Distinguish clean synthetic/optical-marker captures from real-world outdoor/indoor equestrian videos
-            if use_reflective_markers is None:
-                init_mask = self._segment_horse_in_crop(crop)
-                init_blobs = self._detect_joint_salience_blobs(crop, init_mask)
-                # Synthetic lab markers have high blob counts (>18) on ultra-clean low-variance canvas (<50 std)
-                use_reflective_markers = len(init_blobs) >= 18 and float(frame.std()) < 50.0
+            if use_reflective_markers is None and frame is not None:
+                use_reflective_markers = self.is_reflective_marker_frame(frame, qrec)
 
             # Primary Engine: Deep Learning RTMPose AP-10K for real-world videos
             if self.onnx_session is not None and not use_reflective_markers:
                 used_onnx = True
                 curr_full, confs, f_dir = self._infer_ap10k_onnx(
-                    crop, cx1, cy1, w_frame, h_frame
+                    crop, cx1, cy1, w_frame, h_frame, box_w=(cx2 - cx1), box_h=(cy2 - cy1)
                 )
                 facing_votes.append(f_dir)
                 for ki, k in enumerate(DLC_KEYPOINT_NAMES):
@@ -860,6 +1031,9 @@ class EquinePoseExtractor:
                     raw_coords[idx, ki, 1] = curr_full[k][1]
                     conf_matrix[idx, ki] = confs[k]
                 prev_gray = curr_gray
+                continue
+
+            if frame is None:
                 continue
 
             if qrec.mask_crop is not None and qrec.mask_crop.shape[:2] == (ch, cw):
@@ -903,7 +1077,7 @@ class EquinePoseExtractor:
                 )
 
             # Map back to full-frame pixel coordinates
-            curr_full: Dict[str, Tuple[float, float]] = {}
+            curr_full = {}
             for ki, k in enumerate(DLC_KEYPOINT_NAMES):
                 lx, ly = crop_kpts[k]
                 if facing_dir == -1:
@@ -937,7 +1111,7 @@ class EquinePoseExtractor:
 
         # Stabilize contralateral limb identities (prevent L/R swaps on real videos) before AJC smoothing
         if used_onnx:
-            raw_coords = self._stabilize_contralateral_limbs(raw_coords)
+            raw_coords = self._stabilize_contralateral_limbs(raw_coords, conf_matrix=conf_matrix)
 
         # Apply RHDA Savitzky-Golay (window=7, poly=3) for AJC stabilization
         smoothed_coords, jitter_reduction_pct = self._apply_ajc_and_savgol(

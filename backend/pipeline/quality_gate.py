@@ -324,7 +324,7 @@ class RHDAQualityGate:
         bbox: Tuple[int, int, int, int],
         frame_w: int,
         frame_h: int,
-        pad_frac: float = 0.08,
+        pad_frac: float = 0.12,
     ) -> Tuple[int, int, int, int]:
         x1, y1, x2, y2 = bbox
         bw = x2 - x1
@@ -337,6 +337,124 @@ class RHDAQualityGate:
             min(frame_w, x2 + px),
             min(frame_h, y2 + py),
         )
+
+    def process_single_frame(
+        self,
+        idx: int,
+        frame: np.ndarray,
+        fps: float,
+        prev_bbox: Optional[Tuple[int, int, int, int]] = None,
+        ema_bbox: Optional[np.ndarray] = None,
+        max_crop_dim: Optional[int] = None,
+        pad_frac: float = 0.12,
+    ) -> Tuple[FrameQualityRecord, Optional[Tuple[int, int, int, int]], Optional[np.ndarray]]:
+        """
+        Executes RHDA quality gate on a single BGR frame and returns
+        (record, updated_prev_bbox, updated_ema_bbox).
+        When max_crop_dim is set, crop_bgr is downscaled to cap RAM while
+        preserving crop_bbox in the input frame's coordinate space.
+        """
+        h, w = frame.shape[:2]
+        t_s = idx / max(fps, 1e-6)
+
+        det = self._detect_with_yolo(frame)
+        fg_full_mask: Optional[np.ndarray] = None
+        if det is not None:
+            raw_bbox, conf, occ = det
+        else:
+            raw_bbox, conf, occ, fg_full_mask = self._detect_horse_bbox_cv2(frame, prev_bbox=prev_bbox)
+
+        if raw_bbox is None:
+            record = FrameQualityRecord(
+                frame_index=idx,
+                timestamp_s=t_s,
+                passed=False,
+                bbox=None,
+                crop_bbox=None,
+                bbox_norm=None,
+                confidence=0.0,
+                aspect_ratio=0.0,
+                lateral_view=False,
+                occlusion_score=1.0,
+                sharpness=0.0,
+                rejection_reason="no_horse_detected",
+                crop_bgr=None,
+            )
+            return record, prev_bbox, ema_bbox
+
+        # Temporal EMA smoothing on bbox to stabilize crop region without losing motion
+        raw_arr = np.array(raw_bbox, dtype=np.float32)
+        if ema_bbox is None:
+            new_ema_bbox = raw_arr
+        elif np.max(np.abs(raw_arr - ema_bbox)) < 0.25 * max(w, h):
+            new_ema_bbox = 0.65 * raw_arr + 0.35 * ema_bbox
+        else:
+            new_ema_bbox = raw_arr
+
+        x1, y1, x2, y2 = [int(round(v)) for v in new_ema_bbox]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, max(x1 + 2, x2)), min(h, max(y1 + 2, y2))
+        new_prev_bbox = (x1, y1, x2, y2)
+
+        bw = float(x2 - x1)
+        bh = float(y2 - y1)
+        aspect_ratio = bw / max(bh, 1.0)
+        area_ratio = (bw * bh) / float(max(w * h, 1))
+        lateral_view = bool(self.min_aspect_ratio <= aspect_ratio <= self.max_aspect_ratio)
+
+        roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(roi_gray, cv2.CV_64F).var()) if roi_gray.size > 0 else 0.0
+
+        rejection_reason: Optional[str] = None
+        if area_ratio < self.min_area_ratio:
+            rejection_reason = "subject_too_small"
+        elif not lateral_view:
+            rejection_reason = "non_lateral_aspect_ratio"
+        elif occ > self.max_occlusion_score:
+            rejection_reason = "severe_occlusion"
+        elif conf < self.min_confidence:
+            rejection_reason = "low_detection_confidence"
+        elif sharpness < 8.0:
+            rejection_reason = "severe_motion_blur"
+
+        passed = rejection_reason is None
+        crop_bbox = self._pad_bbox((x1, y1, x2, y2), w, h, pad_frac=pad_frac)
+        cx1, cy1, cx2, cy2 = crop_bbox
+        crop_bgr = frame[cy1:cy2, cx1:cx2].copy() if passed else None
+        mask_crop = fg_full_mask[cy1:cy2, cx1:cx2].copy() if (passed and fg_full_mask is not None) else None
+
+        if passed and crop_bgr is not None and max_crop_dim is not None:
+            ch, cw = crop_bgr.shape[:2]
+            if max(ch, cw) > max_crop_dim:
+                scale = max_crop_dim / float(max(ch, cw))
+                ncw = max(1, int(round(cw * scale)))
+                nch = max(1, int(round(ch * scale)))
+                crop_bgr = cv2.resize(crop_bgr, (ncw, nch), interpolation=cv2.INTER_AREA)
+                if mask_crop is not None:
+                    mask_crop = cv2.resize(mask_crop, (ncw, nch), interpolation=cv2.INTER_NEAREST)
+
+        record = FrameQualityRecord(
+            frame_index=idx,
+            timestamp_s=t_s,
+            passed=passed,
+            bbox=(x1, y1, x2, y2),
+            crop_bbox=crop_bbox,
+            bbox_norm=(
+                round(x1 / float(w), 5),
+                round(y1 / float(h), 5),
+                round(x2 / float(w), 5),
+                round(y2 / float(h), 5),
+            ),
+            confidence=round(conf, 4),
+            aspect_ratio=round(aspect_ratio, 4),
+            lateral_view=lateral_view,
+            occlusion_score=round(occ, 4),
+            sharpness=round(sharpness, 2),
+            rejection_reason=rejection_reason,
+            crop_bgr=crop_bgr,
+            mask_crop=mask_crop,
+        )
+        return record, new_prev_bbox, new_ema_bbox
 
     def process_frames(
         self,
@@ -351,114 +469,24 @@ class RHDAQualityGate:
         prev_bbox: Optional[Tuple[int, int, int, int]] = None
         ema_bbox: Optional[np.ndarray] = None
 
-        aspect_ratios: List[float] = []
-        confidences: List[float] = []
-        occlusion_rejected = 0
-        aspect_rejected = 0
-
         for idx, frame in enumerate(frames_bgr):
-            h, w = frame.shape[:2]
-            t_s = idx / max(fps, 1e-6)
-
-            det = self._detect_with_yolo(frame)
-            fg_full_mask: Optional[np.ndarray] = None
-            if det is not None:
-                raw_bbox, conf, occ = det
-            else:
-                raw_bbox, conf, occ, fg_full_mask = self._detect_horse_bbox_cv2(frame, prev_bbox=prev_bbox)
-
-            if raw_bbox is None:
-                records.append(
-                    FrameQualityRecord(
-                        frame_index=idx,
-                        timestamp_s=t_s,
-                        passed=False,
-                        bbox=None,
-                        crop_bbox=None,
-                        bbox_norm=None,
-                        confidence=0.0,
-                        aspect_ratio=0.0,
-                        lateral_view=False,
-                        occlusion_score=1.0,
-                        sharpness=0.0,
-                        rejection_reason="no_horse_detected",
-                        crop_bgr=None,
-                    )
-                )
-                continue
-
-            # Temporal EMA smoothing on bbox to stabilize crop region without losing motion
-            raw_arr = np.array(raw_bbox, dtype=np.float32)
-            if ema_bbox is None:
-                ema_bbox = raw_arr
-            else:
-                # Only smooth gently if displacement is continuous
-                if np.max(np.abs(raw_arr - ema_bbox)) < 0.25 * max(w, h):
-                    ema_bbox = 0.65 * raw_arr + 0.35 * ema_bbox
-                else:
-                    ema_bbox = raw_arr
-
-            x1, y1, x2, y2 = [int(round(v)) for v in ema_bbox]
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(w, max(x1 + 2, x2)), min(h, max(y1 + 2, y2))
-            prev_bbox = (x1, y1, x2, y2)
-
-            bw = float(x2 - x1)
-            bh = float(y2 - y1)
-            aspect_ratio = bw / max(bh, 1.0)
-            area_ratio = (bw * bh) / float(max(w * h, 1))
-            lateral_view = bool(self.min_aspect_ratio <= aspect_ratio <= self.max_aspect_ratio)
-
-            roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-            sharpness = float(cv2.Laplacian(roi_gray, cv2.CV_64F).var()) if roi_gray.size > 0 else 0.0
-
-            rejection_reason: Optional[str] = None
-            if area_ratio < self.min_area_ratio:
-                rejection_reason = "subject_too_small"
-            elif not lateral_view:
-                rejection_reason = "non_lateral_aspect_ratio"
-                aspect_rejected += 1
-            elif occ > self.max_occlusion_score:
-                rejection_reason = "severe_occlusion"
-                occlusion_rejected += 1
-            elif conf < self.min_confidence:
-                rejection_reason = "low_detection_confidence"
-            elif sharpness < 8.0:
-                rejection_reason = "severe_motion_blur"
-
-            passed = rejection_reason is None
-            crop_bbox = self._pad_bbox((x1, y1, x2, y2), w, h, pad_frac=0.08)
-            cx1, cy1, cx2, cy2 = crop_bbox
-            crop_bgr = frame[cy1:cy2, cx1:cx2].copy() if passed else None
-            mask_crop = fg_full_mask[cy1:cy2, cx1:cx2].copy() if (passed and fg_full_mask is not None) else None
-
-            if passed:
-                aspect_ratios.append(aspect_ratio)
-                confidences.append(conf)
-
-            records.append(
-                FrameQualityRecord(
-                    frame_index=idx,
-                    timestamp_s=t_s,
-                    passed=passed,
-                    bbox=(x1, y1, x2, y2),
-                    crop_bbox=crop_bbox,
-                    bbox_norm=(
-                        round(x1 / float(w), 5),
-                        round(y1 / float(h), 5),
-                        round(x2 / float(w), 5),
-                        round(y2 / float(h), 5),
-                    ),
-                    confidence=round(conf, 4),
-                    aspect_ratio=round(aspect_ratio, 4),
-                    lateral_view=lateral_view,
-                    occlusion_score=round(occ, 4),
-                    sharpness=round(sharpness, 2),
-                    rejection_reason=rejection_reason,
-                    crop_bgr=crop_bgr,
-                    mask_crop=mask_crop,
-                )
+            record, prev_bbox, ema_bbox = self.process_single_frame(
+                idx,
+                frame,
+                fps=fps,
+                prev_bbox=prev_bbox,
+                ema_bbox=ema_bbox,
             )
+            records.append(record)
+
+        return records, self.summarize_records(records)
+
+    def summarize_records(self, records: List[FrameQualityRecord]) -> Dict[str, Any]:
+        """Aggregates RHDA quality gate summary statistics from per-frame records."""
+        aspect_ratios = [r.aspect_ratio for r in records if r.passed]
+        confidences = [r.confidence for r in records if r.passed]
+        occlusion_rejected = sum(1 for r in records if r.rejection_reason == "severe_occlusion")
+        aspect_rejected = sum(1 for r in records if r.rejection_reason == "non_lateral_aspect_ratio")
 
         total_frames = len(records)
         valid_frames = sum(1 for r in records if r.passed)
@@ -467,7 +495,7 @@ class RHDAQualityGate:
         mean_ar = float(np.mean(aspect_ratios)) if aspect_ratios else 0.0
         mean_conf = float(np.mean(confidences)) if confidences else 0.0
 
-        summary = {
+        return {
             "engine": self.engine_name,
             "total_frames": total_frames,
             "valid_frames": valid_frames,
@@ -479,4 +507,3 @@ class RHDAQualityGate:
             "occlusion_rejected_count": occlusion_rejected,
             "aspect_rejected_count": aspect_rejected,
         }
-        return records, summary
