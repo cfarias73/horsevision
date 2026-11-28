@@ -329,6 +329,7 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
   const [currentFrameIdx, setCurrentFrameIdx] = useState(0);
   const [videoAspect, setVideoAspect] = useState(null);
   const [showSymmetryBars, setShowSymmetryBars] = useState(false);
+  const [videoError, setVideoError] = useState(false);
 
   const frames = analysisData.frames || [];
   const edges = analysisData.skeleton_edges || [];
@@ -824,18 +825,72 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
     drawFrameOverlay(currentFrameIdx);
   }, [currentFrameIdx, drawFrameOverlay, showReticles, showAngles, showGateBox, markerMode, autoCrop]);
 
+  useEffect(() => {
+    setVideoError(false);
+    setIsPlaying(false);
+    setIsEnded(false);
+    setCurrentFrameIdx(0);
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      video.load();
+    }
+  }, [analysisData.video_url]);
+
+  useEffect(() => {
+    if (!videoError || !isPlaying || lastValidFrameIdx <= 0) return;
+    let rafId = null;
+    let lastTs = performance.now();
+    let frac = currentFrameIdx;
+    const step = (now) => {
+      const dt = (now - lastTs) / 1000;
+      lastTs = now;
+      frac += dt * fps * playbackRate;
+      if (frac >= lastValidFrameIdx) {
+        setCurrentFrameIdx(lastValidFrameIdx);
+        setIsPlaying(false);
+        setIsEnded(true);
+        return;
+      }
+      setCurrentFrameIdx(Math.floor(frac));
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [videoError, isPlaying, playbackRate, fps, lastValidFrameIdx]);
+
   const handleStopAndReset = useCallback(() => {
     const video = videoRef.current;
-    if (!video) return;
+    if (videoError || !video) {
+      setCurrentFrameIdx(0);
+      setIsPlaying(false);
+      setIsEnded(false);
+      drawFrameOverlay(0);
+      return;
+    }
     video.pause();
     video.currentTime = 0;
     setCurrentFrameIdx(0);
     setIsPlaying(false);
     setIsEnded(false);
     drawFrameOverlay(0);
-  }, [drawFrameOverlay]);
+  }, [drawFrameOverlay, videoError]);
 
   const togglePlay = () => {
+    if (videoError) {
+      if (isPlaying) {
+        setIsPlaying(false);
+      } else {
+        if (currentFrameIdx >= lastValidFrameIdx || isEnded) {
+          setCurrentFrameIdx(0);
+          setIsEnded(false);
+        }
+        setIsPlaying(true);
+      }
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
@@ -856,9 +911,17 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
   };
 
   const seekToFrame = (idx) => {
-    const video = videoRef.current;
-    if (!video || !totalFrames) return;
+    if (!totalFrames) return;
     const clamped = Math.min(lastValidFrameIdx, Math.max(0, idx));
+    if (videoError) {
+      setIsPlaying(false);
+      setCurrentFrameIdx(clamped);
+      setIsEnded(clamped >= lastValidFrameIdx);
+      drawFrameOverlay(clamped);
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) return;
     video.pause();
     video.currentTime = clamped / fps;
     setCurrentFrameIdx(clamped);
@@ -959,6 +1022,8 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
             playsInline
             muted
             preload="auto"
+            onError={() => setVideoError(true)}
+            onLoadedData={() => setVideoError(false)}
             className={`w-full h-full object-contain block ${
               autoCrop ? 'opacity-[0.01] pointer-events-none' : 'opacity-100'
             }`}
@@ -967,6 +1032,12 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
             ref={canvasRef}
             className="pointer-events-none absolute inset-0 w-full h-full"
           />
+
+          {videoError && (
+            <span className="absolute top-2.5 left-2.5 z-10 font-mono text-[10px] font-semibold px-2.5 py-1 rounded-full bg-black/70 border border-white/15 text-white/85 backdrop-blur-md">
+              Solo telemetría · video archivado
+            </span>
+          )}
 
           {/* Top-Right Floating Auto-Crop Toggle */}
           <button

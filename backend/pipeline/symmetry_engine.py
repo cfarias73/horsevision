@@ -126,9 +126,22 @@ class EquineSymmetryEngine:
         withers_y_px = np.array([p["keypoints_px"]["withers"][1] for p in per_frame_poses], dtype=np.float64)
         hip_y_px = np.array([p["keypoints_px"]["hip"][1] for p in per_frame_poses], dtype=np.float64)
 
-        poll_mm = _filter_vertical_signal((np.median(poll_y_px) - poll_y_px) * mm_per_px, fps)
-        withers_mm = _filter_vertical_signal((np.median(withers_y_px) - withers_y_px) * mm_per_px, fps)
-        croup_mm = _filter_vertical_signal((np.median(hip_y_px) - hip_y_px) * mm_per_px, fps)
+        ground_cam_y = kinematics.get("ground_cam_y_px")
+        withers_h_px = max(float(kinematics.get("withers_height_px", 120.0)), 25.0)
+        use_ground_ref = False
+        if ground_cam_y is not None and len(ground_cam_y) == n_frames:
+            g_ref = np.asarray(ground_cam_y, dtype=np.float64)
+            g_ptp = float(np.percentile(g_ref, 98) - np.percentile(g_ref, 2))
+            use_ground_ref = g_ptp > (0.08 * withers_h_px)
+
+        if use_ground_ref:
+            poll_mm = _filter_vertical_signal((g_ref - poll_y_px) * mm_per_px, fps)
+            withers_mm = _filter_vertical_signal((g_ref - withers_y_px) * mm_per_px, fps)
+            croup_mm = _filter_vertical_signal((g_ref - hip_y_px) * mm_per_px, fps)
+        else:
+            poll_mm = _filter_vertical_signal((np.median(poll_y_px) - poll_y_px) * mm_per_px, fps)
+            withers_mm = _filter_vertical_signal((np.median(withers_y_px) - withers_y_px) * mm_per_px, fps)
+            croup_mm = _filter_vertical_signal((np.median(hip_y_px) - hip_y_px) * mm_per_px, fps)
 
         # --- 1. FORELIMBS (LF vs RF): Head Nod & Withers Drop ---
         lf_iv = limb_phases["LF"]["stance_intervals"]

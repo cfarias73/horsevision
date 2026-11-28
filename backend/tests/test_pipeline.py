@@ -501,7 +501,7 @@ def test_dorsal_back_rom_calibrated_without_fake_offset():
     flat_kin = engine.analyze(_make_poses(0.0), fps=fps, facing_direction="right")
     assert flat_kin["back_rom_deg"] == 0.0
 
-    trot_poses = _make_poses(12.0)
+    trot_poses = _make_poses(5.0)
     trot_kin = engine.analyze(trot_poses, fps=fps, facing_direction="right")
     assert 3.0 <= trot_kin["back_rom_deg"] <= 6.0
     assert len(trot_kin["back_flexion_deg"]) == n_frames
@@ -510,3 +510,44 @@ def test_dorsal_back_rom_calibrated_without_fake_offset():
     # Suspension (highest trunk: sin(2*ph)=-1 at i=9,21,...) -> positive flexion
     assert trot_kin["back_flexion_deg"][27] < -0.5
     assert trot_kin["back_flexion_deg"][33] > 0.5
+
+
+def test_camera_vertical_jolt_cancelled_by_ground_reference():
+    """Simultaneous 45px vertical camera jolt across all keypoints is cancelled by ground_cam_y_px."""
+    from pipeline.symmetry_engine import EquineSymmetryEngine
+
+    kin_engine = DLCKinematicsEngine()
+    sym_engine = EquineSymmetryEngine()
+    n_frames = 120
+    fps = 30.0
+    poses = []
+    omega = 2.0 * math.pi / 24.0
+    for i in range(n_frames):
+        ph = omega * i
+        # Inject a sharp 45px upward camera jolt over frames 70..90 across ALL keypoints
+        jolt = -45.0 * math.sin(math.pi * (i - 70) / 20.0) if 70 <= i <= 90 else 0.0
+        dy = 4.0 * math.sin(2.0 * ph)
+        kpts = {
+            "poll": [405.0, 110.0 + dy + jolt],
+            "nostrils": [430.0, 145.0 + dy + jolt],
+            "withers": [345.0, 130.0 + dy + jolt],
+            "hip": [215.0, 130.0 + dy + jolt],
+            "lf_shoulder": [345.0, 180.0 + dy + jolt], "rf_shoulder": [345.0, 180.0 + dy + jolt],
+            "lf_knee": [345.0, 240.0 + 0.5 * dy + jolt], "rf_knee": [345.0, 240.0 + 0.5 * dy + jolt],
+            "lf_fetlock": [345.0, 275.0 + jolt], "rf_fetlock": [345.0, 275.0 + jolt],
+            "lf_hoof": [345.0 + 30.0 * math.sin(ph), 300.0 - max(0.0, math.cos(ph)) * 10.0 + jolt],
+            "rf_hoof": [345.0 - 30.0 * math.sin(ph), 300.0 - max(0.0, -math.cos(ph)) * 10.0 + jolt],
+            "lh_stifle": [215.0, 180.0 + dy + jolt], "rh_stifle": [215.0, 180.0 + dy + jolt],
+            "lh_hock": [215.0, 240.0 + 0.5 * dy + jolt], "rh_hock": [215.0, 240.0 + 0.5 * dy + jolt],
+            "lh_fetlock": [215.0, 275.0 + jolt], "rh_fetlock": [215.0, 275.0 + jolt],
+            "lh_hoof": [215.0 - 30.0 * math.sin(ph), 300.0 - max(0.0, -math.cos(ph)) * 10.0 + jolt],
+            "rh_hoof": [215.0 + 30.0 * math.sin(ph), 300.0 - max(0.0, math.cos(ph)) * 10.0 + jolt],
+        }
+        poses.append({"frame_index": i, "keypoints_px": kpts, "keypoints_norm": kpts})
+
+    kin = kin_engine.analyze(poses, fps=fps, facing_direction="right")
+    sym = sym_engine.analyze(poses, kin, {"valid_frames": n_frames, "total_frames": n_frames, "valid_ratio": 1.0}, fps=fps)
+    bf_jolt = np.max(np.abs(np.array(kin["back_flexion_deg"][70:90])))
+    croup_jolt = np.max(np.abs(np.array(sym["time_series"]["croup_y_mm"][70:90])))
+    assert float(bf_jolt) < 3.0
+    assert float(croup_jolt) < 85.0

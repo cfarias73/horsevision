@@ -9,9 +9,9 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
 - **Seguimiento de extremidades y prevención de intercambios (`LH ↔ RH`, `LF ↔ RF`)** en [pose_extractor.py](backend/pipeline/pose_extractor.py):
   - Solver Viterbi de 2.º orden con penalización explícita a rebotes en "V" en los cruces y acoplamiento diagonal en trote.
   - Margen inferior de recorte ampliado al 22% (`quality_gate.py`) + piso anatómico de hueso rígido en caña para que el marcador inferior permanezca en la pezuña/casco.
-- **Calibración del dorso (lomo)** en [pose_extractor.py](backend/pipeline/pose_extractor.py), [kinematics_dlc.py](backend/pipeline/kinematics_dlc.py) y [main.py](backend/main.py):
+- **Calibración del dorso (lomo) y cancelación de sacudón de cámara** en [pose_extractor.py](backend/pipeline/pose_extractor.py), [kinematics_dlc.py](backend/pipeline/kinematics_dlc.py), [symmetry_engine.py](backend/pipeline/symmetry_engine.py) y [main.py](backend/main.py):
   - Se eliminó la contaminación de `tail_root` dentro de `withers_y` y el offset artificial `+3.2°`.
-  - `back_rom_deg` y `frames[i].live_metrics.back_flexion_deg` siguen la mecánica real de apoyo/suspensión del tronco (`-` extensión en pleno apoyo, `+` flexión en impulso/vuelo), filtrada en banda de zancada (`0.65–6.0 Hz`), con `back_flexion_min_deg` y `back_flexion_max_deg` en `kinematics_summary` de forma 100% aditiva para iOS 1.0.
+  - `back_rom_deg`, `frames[i].live_metrics.back_flexion_deg` y las ondas verticales de `Oscilación Vertical` (`poll_y_mm`, `croup_y_mm`) se referencian al suelo móvil (casco más bajo suavizado en 3 cuadros), cancelando sacudones verticales bruscos del teléfono y alineando la fase (`-` extensión en pleno apoyo, `+` flexión en vuelo), con `back_flexion_min_deg` y `back_flexion_max_deg` en `kinematics_summary` de forma 100% aditiva para iOS 1.0.
 
 ---
 
@@ -19,10 +19,11 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
 - **Goniómetro dorsal calibrado tipo RealHorse** en `appstore/src/product/components/AnalysisView.jsx`:
   - Reemplaza el ángulo geométrico constante de `14.9°` por el **`ROM` real del backend**.
   - Escala simétrica **`+4` a `-4`** dentro del círculo asentado sobre el lomo (`+` flexión en vuelo / `-` extensión en apoyo), con banda de barrido P5–P95 en violeta tenue y **curva dinámica sutil** cuadro a cuadro impulsada por `live_metrics.back_flexion_deg`, además de la lectura instantánea firmada (`+X.X°` / `-X.X°`).
-- **Apertura post-análisis directa en `Telemetría & Video`** (`appstore/src/product/App.jsx`, `appstore/src/product/components/NativeShell.jsx`, `appstore/src/product/components/AnalysisView.jsx`):
+- **Apertura post-análisis directa en `Telemetría & Video` y recarga segura desde Historial** (`appstore/src/product/App.jsx`, `appstore/src/product/components/NativeShell.jsx`, `appstore/src/product/components/AnalysisView.jsx`):
   - Al terminar un análisis o abrir una sesión del historial, abre por defecto en `Telemetría & Video` (visor con las mediciones sobre el caballo).
   - Selector superior reordenado de izquierda a derecha: **`[ Telemetría & Video | Diagnóstico IA ]`**.
   - Badge compacto **`Score/100`** en el banner del visor junto al botón **`Ver Resultados`**.
+  - `<AnalysisView>` con `key` por `session_id`/`video_url`, `video.load()` al cambiar de sesión y reproducción/scrubbing de solo telemetría si el MP4 de una sesión antigua ya fue limpiado del servidor.
 
 ---
 

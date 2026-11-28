@@ -151,12 +151,17 @@ class DLCKinematicsEngine:
         croup_elevation_mm = (baseline_hip_y - hip_xy[:, 1]) * mm_per_px
 
         # Dorsal thoracolumbar flexion (+ in suspension/push-off) / extension (- in mid-stance)
+        # Referenced against centered 3-frame lowest-hoof height to cancel sudden handheld camera jerks
+        max_hoof_y = np.maximum.reduce([hoof_arrays[limb][:, 1] for limb in ("LF", "RF", "LH", "RH")])
+        ground_cam_y = uniform_filter1d(max_hoof_y, size=3, mode="nearest") if n_frames >= 3 else max_hoof_y.copy()
+
         back_len_px = np.maximum(
             np.hypot(hip_xy[:, 0] - withers_xy[:, 0], hip_xy[:, 1] - withers_xy[:, 1]),
             20.0,
         )
         trunk_y = 0.5 * (withers_xy[:, 1] + hip_xy[:, 1])
-        trunk_up = detrend(-trunk_y, type="linear") if n_frames >= 6 else (np.median(trunk_y) - trunk_y)
+        trunk_height_rel = ground_cam_y - trunk_y
+        trunk_up = detrend(trunk_height_rel, type="linear") if n_frames >= 6 else (trunk_height_rel - np.median(trunk_height_rel))
         nyq = 0.5 * max(fps, 1.0)
         if n_frames >= 24 and fps >= 10.0 and (0.65 / nyq) < 0.85:
             try:
@@ -172,7 +177,7 @@ class DLCKinematicsEngine:
         else:
             trunk_up_osc = trunk_up
 
-        spine_osc = np.degrees(2.0 * np.arctan2(0.12 * trunk_up_osc, 0.5 * back_len_px))
+        spine_osc = np.degrees(2.0 * np.arctan2(0.28 * trunk_up_osc, 0.5 * back_len_px))
         back_flexion_deg = [round(float(v), 2) for v in spine_osc]
         if n_frames >= 10:
             p5_back = float(np.percentile(spine_osc, 5))
@@ -399,6 +404,7 @@ class DLCKinematicsEngine:
             "withers_height_px": round(withers_height_px, 1),
             "mm_per_px": mm_per_px,
             "y_ground_px": round(y_ground_px, 1),
+            "ground_cam_y_px": ground_cam_y,
             "stride_length_normalized": round(stride_length_norm, 2),
             "stride_length_m": round(stride_length_m, 2),
             "cadence_spm": round(cadence_spm, 1),
