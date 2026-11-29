@@ -25,6 +25,7 @@ Estos ajustes corren 100% en el servidor, por lo que **la v1.0 en revisión ya s
   - Badge compacto **`Score/100`** en el banner del visor junto al botón **`Ver Resultados`**.
   - `<AnalysisView>` con `key` por `session_id`/`video_url`, `video.load()` al cambiar de sesión y reproducción/scrubbing de solo telemetría si el MP4 de una sesión antigua ya fue limpiado del servidor.
   - **`Gráfica de Asimetría` desplegada por defecto** (`showSymmetryBars = true`) y corrección de consistencia entre fase dominante (`Impacto` vs `Impulso`), extremidad afectada y color/altura de barras en `appstore/src/product/components/SymmetryBarCard.jsx`.
+  - **Barra de estado de las 4 extremidades fija en una sola fila** (`grid-cols-4` en `AnalysisView.jsx`) para que `LF`/`RF`/`LH`/`RH` nunca salten a una segunda línea ni muevan el alto del visor al reproducir.
 - **Nuevo recuadro `Diagnóstico Estimado de Cojera` (AAEP 0–5 orientativo + Impacto vs. Impulso)** en `appstore/src/product/components/LamenessEstimateCard.jsx`, `AnalysisView.jsx` y `ReportView.jsx`:
   - Muestra grado estimado **AAEP 0/5–4/5** con barra segmentada de 5 niveles, extremidad sospechosa, clasificación clínica (**De Impacto ΔYmin**, **De Impulso ΔYmax**, **Mixta** o **Equilibrada**), aviso de posible compensación en el otro tercio y comparativa visual de `Impacto` vs `Impulso`.
 - **Eje X limpio y sin traslapes en `Evolución Temporal`** (`appstore/src/product/components/HorseEvolutionChart.jsx`):

@@ -1079,8 +1079,8 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
         </div>
 
         {/* Live 4-Limb Stance Contact Pills Strip */}
-        <div className="w-full px-3.5 py-2.5 card-3d-subtle border-t border-slate-200 dark:border-[#26262A] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 flex-wrap">
+        <div className="w-full px-2.5 py-2 card-3d-subtle border-t border-slate-200 dark:border-[#26262A] flex items-center justify-between gap-1.5 flex-nowrap">
+          <div className="grid grid-cols-4 gap-1 flex-1 min-w-0">
             {[
               { id: 'LF', color: '#00F0FF' },
               { id: 'RF', color: '#3B82F6' },
@@ -1091,7 +1091,7 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
               return (
                 <span
                   key={limb.id}
-                  className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full border transition-all flex items-center gap-1 shadow-sm"
+                  className="font-mono text-[9px] sm:text-[10px] font-bold tracking-tight px-1 py-0.5 rounded-full border transition-colors flex items-center justify-center gap-1 shadow-sm whitespace-nowrap min-w-0"
                   style={{
                     borderColor: inStance ? limb.color : 'rgba(100,116,139,0.3)',
                     backgroundColor: inStance ? `${limb.color}26` : 'rgba(100,116,139,0.08)',
@@ -1099,15 +1099,15 @@ export default function AnalysisView({ analysisData, horse, onViewReport }) {
                   }}
                 >
                   <span
-                    className="w-1.5 h-1.5 rounded-full"
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
                     style={{ backgroundColor: inStance ? limb.color : '#94A3B8' }}
                   />
-                  {limb.id} {inStance ? 'Apoyo' : 'Vuelo'}
+                  <span className="truncate">{limb.id} {inStance ? 'Apoyo' : 'Vuelo'}</span>
                 </span>
               );
             })}
           </div>
-          <span className="font-mono text-[11px] text-slate-700 dark:text-zinc-300 tabular-nums shrink-0 font-bold">
+          <span className="font-mono text-[10px] sm:text-[11px] text-slate-700 dark:text-zinc-300 tabular-nums shrink-0 font-bold whitespace-nowrap">
             F{String(currentFrameIdx + 1).padStart(3, '0')}/{lastValidFrameIdx + 1}
           </span>
         </div>
