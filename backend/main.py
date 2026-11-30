@@ -388,6 +388,7 @@ def _extract_quality_and_poses(
             if sampled_idx == 0:
                 proc_h, proc_w = frame.shape[:2]
 
+            t_qg0 = time.perf_counter() if sampled_idx == 0 else None
             qrec, prev_bbox, ema_bbox = quality_gate.process_single_frame(
                 sampled_idx,
                 frame,
@@ -395,6 +396,7 @@ def _extract_quality_and_poses(
                 prev_bbox=prev_bbox,
                 ema_bbox=ema_bbox,
                 max_crop_dim=384,
+                yolo_stride=3,
             )
 
             if not checked_synthetic and qrec.passed:
@@ -422,12 +424,15 @@ def _extract_quality_and_poses(
     total_frames = len(quality_records)
     quality_summary = quality_gate.summarize_records(quality_records)
     _raise_if_low_quality(quality_summary, total_frames, language)
+    logger.info("Stage 1/4 Quality Gate complete: %d/%d valid frames", quality_summary["valid_frames"], total_frames)
 
+    t_pose0 = time.perf_counter()
     per_frame_poses, pose_summary = pose_extractor.extract_poses(
         None,
         quality_records,
         frame_size=(proc_w, proc_h),
     )
+    logger.info("Stage 2/4 Pose Extraction complete in %.2fs (%d frames)", time.perf_counter() - t_pose0, total_frames)
     for qrec in quality_records:
         qrec.crop_bgr = None
         qrec.mask_crop = None
@@ -790,6 +795,7 @@ def run_full_pipeline(
         )
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+    logger.info("Pipeline complete for %s: %d frames in %.2fs", video_name, total_frames, elapsed_ms / 1000.0)
 
     payload = {
         "session_id": uuid.uuid4().hex[:12],

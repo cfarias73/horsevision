@@ -349,6 +349,7 @@ class RHDAQualityGate:
         ema_bbox: Optional[np.ndarray] = None,
         max_crop_dim: Optional[int] = None,
         pad_frac: float = 0.12,
+        yolo_stride: int = 1,
     ) -> Tuple[FrameQualityRecord, Optional[Tuple[int, int, int, int]], Optional[np.ndarray]]:
         """
         Executes RHDA quality gate on a single BGR frame and returns
@@ -359,12 +360,25 @@ class RHDAQualityGate:
         h, w = frame.shape[:2]
         t_s = idx / max(fps, 1e-6)
 
-        det = self._detect_with_yolo(frame)
         fg_full_mask: Optional[np.ndarray] = None
-        if det is not None:
-            raw_bbox, conf, occ = det
+        if (
+            yolo_stride > 1
+            and idx % yolo_stride != 0
+            and prev_bbox is not None
+            and ema_bbox is not None
+            and self.yolo_model is not None
+        ):
+            raw_bbox = prev_bbox
+            conf = float(getattr(self, "_last_det_conf", 0.90))
+            occ = float(getattr(self, "_last_det_occ", 0.05))
         else:
-            raw_bbox, conf, occ, fg_full_mask = self._detect_horse_bbox_cv2(frame, prev_bbox=prev_bbox)
+            det = self._detect_with_yolo(frame)
+            if det is not None:
+                raw_bbox, conf, occ = det
+                self._last_det_conf = conf
+                self._last_det_occ = occ
+            else:
+                raw_bbox, conf, occ, fg_full_mask = self._detect_horse_bbox_cv2(frame, prev_bbox=prev_bbox)
 
         if raw_bbox is None:
             record = FrameQualityRecord(
